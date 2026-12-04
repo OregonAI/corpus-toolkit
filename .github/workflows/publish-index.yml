@@ -15,7 +15,7 @@
 # Do NOT call this from a corpus that already deploys Pages itself — two workflows
 # deploying to one Pages site will fight over the `pages` concurrency group.
 #
-# THE CALLER MUST GRANT PERMISSIONS. The `permissions:` block on the job below cannot
+# THE CALLER MUST GRANT PERMISSIONS. The `permissions:` blocks on the jobs below cannot
 # obtain anything the caller does not already have — a reusable workflow can only REDUCE
 # the caller's permissions, never escalate. With this org's read-only default token, a
 # caller that omits them fails with `startup_failure` and NO job, so there is no log to
@@ -55,18 +55,19 @@ on:
         default: _meta/corpus.yml
 
 jobs:
-  publish:
+  # TWO JOBS, ON PURPOSE (#225). Upload and deploy used to be steps of one job, and
+  # `deploy-pages` sometimes listed the run's artifacts a fraction of a second after
+  # the upload finished and got `Found 0 artifact(s)`: "No artifacts named
+  # "github-pages" were found for this workflow run" (actions/deploy-pages#458, seen in
+  # states-government-it#70 on 2026-11-23 and 11-30, and in two repos with their own
+  # inline pages.yml on 11-23). deploy-pages does not retry that lookup. Starting a
+  # second job puts tens of seconds between the upload and the lookup. Do not merge
+  # them back, and do not replace this with a `sleep`: that guesses at a delay nobody
+  # controls.
+  build:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
-    concurrency:
-      group: pages
-      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -91,5 +92,19 @@ jobs:
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
       - id: deploy
         uses: actions/deploy-pages@v4
