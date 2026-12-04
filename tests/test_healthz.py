@@ -294,3 +294,77 @@ def test_mounted_route_answers_200_then_503_and_ignores_the_host_allow_list(tmp_
         assert status == 200 and body == {"ok": True, "deep": False}
     finally:
         server.should_exit = True
+
+
+# ------------------------------------------------------------------------- through main()
+
+CORPUS_YML = """\
+corpus:
+  id: "t"
+  name: "T"
+  jurisdiction: "oregon"
+  archetype: "document"
+  schema_version: 1
+  contract_version: 1
+content_roots:
+  - path: "docs"
+    doc_type: doc
+disclaimer_marker: "NON-AUTHORITATIVE"
+"""
+
+
+def test_corpus_mcp_serve_main_serves_healthz_through_the_cors_wrap(tmp_path, monkeypatch):
+    """The user-facing claim: `corpus-mcp-serve --http` itself answers GET <path>/healthz.
+
+    Driven through `server.main()` with only the final `run_http_app` replaced, and the
+    route probed INSIDE that replacement, on the exact object main() hands over to be
+    served. So the test fails if main() stops mounting the route, mounts it on an app
+    other than the one served, or mounts it only after serving has begun (in production
+    run_http_app never returns, so anything after it never happens). --allowed-origin is
+    set so the CORS-wrapped app is the one under test."""
+    import uvicorn
+
+    from corpus_toolkit.mcp import sdk, server
+
+    # A real corpus: main() builds its own FTS index from it, so the count is the server's.
+    (tmp_path / "_meta").mkdir()
+    (tmp_path / "_meta" / "corpus.yml").write_text(CORPUS_YML)
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "alpha.md").write_text(
+        "---\nschema_version: 1\ncorpus: t\nid: alpha\ntitle: Alpha\ndoc_type: doc\n---\n\n"
+        "NON-AUTHORITATIVE test document.\n")
+    monkeypatch.setenv("MIN_DOCS", "1")
+    port = _free_port()
+    origin = "https://claude.ai"
+    monkeypatch.setattr("sys.argv", [
+        "corpus-mcp-serve", "--config", str(tmp_path / "_meta" / "corpus.yml"), "--http",
+        "--host", "127.0.0.1", "--port", str(port), "--path", "/t/mcp",
+        "--allowed-origin", origin])
+
+    seen = {}
+
+    def run_and_probe(mcp, served, kwargs):
+        uv = uvicorn.Server(uvicorn.Config(served, host="127.0.0.1", port=port,
+                                           log_level="error"))
+        threading.Thread(target=uv.run, daemon=True).start()
+        for _ in range(100):
+            if uv.started:
+                break
+            time.sleep(0.05)
+        try:
+            base = f"http://127.0.0.1:{port}/t/mcp/healthz"
+            req = urllib.request.Request(base, headers={"Origin": origin})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                seen["status"], seen["body"] = r.status, json.loads(r.read())
+                seen["acao"] = r.headers.get("access-control-allow-origin")
+            seen["shallow"] = _get(base + "?deep=0")
+        finally:
+            uv.should_exit = True
+
+    monkeypatch.setattr(sdk, "run_http_app", run_and_probe)
+    server.main()
+
+    assert seen.get("status") == 200, seen
+    assert seen["body"]["ok"] is True and seen["body"]["fts_docs"] == 1
+    assert seen["acao"] == origin, "the probed app was not the CORS-wrapped one main() serves"
+    assert seen["shallow"] == (200, {"ok": True, "deep": False})
