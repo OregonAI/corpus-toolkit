@@ -347,6 +347,47 @@ class CorpusFramework:
         factory = getattr(mod, "make", None)
         return factory(self.config) if callable(factory) else mod
 
+    def _semantic_status(self) -> dict:
+        """`corpus_overview().semantic`: whether hybrid search is really hybrid right now
+        (corpus-toolkit#226).
+
+        `search_corpus` degrades to keyword-only with nothing in its response saying so,
+        which is the right behaviour for a search and the reason this has to be said
+        somewhere: a corpus whose encoder was down at startup served keyword-only for its
+        whole life while every response looked normal. This is the one place an agent or an
+        operator can read the state without a log.
+
+        A module with `status()` (the shipped one) answers for itself. A corpus-supplied
+        module that predates it is asked `available()` and can give no reason; one with
+        neither is assumed available, exactly as `search_corpus` assumes it.
+        """
+        sem = self._semantic
+        if sem is None:
+            return {"available": False, "encoder_model": None,
+                    "reason": "this corpus configures no semantic_search_module"}
+        status = getattr(sem, "status", None)
+        if callable(status):
+            try:
+                out = dict(status())
+            except Exception as e:                       # noqa: BLE001
+                return {"available": False, "encoder_model": None,
+                        "reason": f"semantic module status() raised {type(e).__name__}"}
+            out["available"] = bool(out.get("available"))
+            out.setdefault("reason", None)
+            out.setdefault("encoder_model", None)
+            return out
+        avail = getattr(sem, "available", None)
+        try:
+            ok = bool(avail()) if callable(avail) else True
+        except Exception as e:                           # noqa: BLE001
+            # corpus_overview is the front door and never called into the semantic module
+            # before #226: a legacy module whose available() raises must cost it this
+            # field, not the whole call.
+            return {"available": False, "encoder_model": None,
+                    "reason": f"semantic module available() raised {type(e).__name__}"}
+        return {"available": ok, "encoder_model": None,
+                "reason": None if ok else "semantic module reports unavailable"}
+
     def _load_backend(self):
         """Pick the retrieval backend. A corpus opts into a different one by setting
         plugins.retrieval_module to an attr path ("src.odata_backend:ODataBackend").
@@ -1432,6 +1473,7 @@ class CorpusFramework:
             **self._envelope(),
             "graph_edges": self._graph_edge_count,
             "contract_version": self.config.contract_version,
+            "semantic": self._semantic_status(),
         }
         if (fault := self.config.front_door_fault):
             # Do not let a bad front door pass as a fact about the world. The disclaimer

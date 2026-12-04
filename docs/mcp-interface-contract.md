@@ -11,7 +11,7 @@ oregon-policy-repo server.
 What this corpus contains and does not. Agents call this first. Fields:
 `corpus`, `archetype`, `authoritative_source`, `jurisdiction`, `disclaimer`,
 `documents_by_type`, `content_mode` (counts by verbatim/summary/mixed/stub),
-`jurisdictions`, `commit`, `graph_edges`, `contract_version` — plus whatever the
+`jurisdictions`, `commit`, `graph_edges`, `contract_version`, `semantic` — plus whatever the
 corpus's retrieval backend adds (an API corpus reports its live endpoints here).
 
 `jurisdiction` is the one value `corpus.yml` declares. `jurisdictions` is what the
@@ -21,6 +21,22 @@ document has none. A single-jurisdiction corpus reports one entry. Documents wit
 jurisdiction on the document or in the config are not filed under an invented name: they
 are counted in `jurisdiction_unspecified`, present only when non-zero. Additive, so the
 contract stays v1; a custom retrieval backend that does not report it simply omits it.
+
+`semantic` says whether hybrid search is really hybrid **right now** (corpus-toolkit#226):
+`{available, reason, encoder_model}`. `search_corpus` degrades to keyword-only without saying
+so in its own response, so this is where the degrade is visible. `available: false` carries a
+`reason` naming the stage that failed and the exception type — `artifact could not be loaded
+(…)`, `query encoder unavailable (…)`, `query encoder failed during a search (…)`, or `this
+corpus configures no semantic_search_module` — never the full message, which can carry an
+internal encoder address. A deterministic failure's reason ends `; not retried`. While
+unavailable, the shipped module also reports `retrying` (false once a failure is known not
+to heal without a restart) and, once the vectors have loaded, `artifact_model`. The block is
+the **cached** state: `corpus_overview` never loads the artifact or probes the encoder, so
+before this server's first search it reads `not loaded yet (loads on the first search)`. It
+holds nothing that changes from call to call. A transient failure is retried, so `false` is
+a current state, not a verdict for the life of the server. A corpus-supplied module without
+`status()` is reported from its `available()`, with no reason (or the exception type, if
+`available()` raises). Additive; the contract stays v1.
 
 ### `search_corpus(query, doc_type?, issuing_body?, limit?, mode?, jurisdiction?, tags?)`
 Full-corpus search. Returns a ranked **list** of hits with `id`, `title`,

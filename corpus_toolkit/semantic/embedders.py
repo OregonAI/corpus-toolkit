@@ -123,13 +123,22 @@ class RemoteEmbedder:
     The service is asked for its model id and dim at construction, and BOTH are checked
     against the artifact by the caller. A remote encoder quietly running a different
     model than the vectors were built with is the one failure this must not have.
+
+    The `/info` probe, and the serve side's one-text dimension probe that follows it, have
+    their own SHORT timeout (`probe_timeout`, default 5 s, env
+    `CORPUS_SEMANTIC_PROBE_TIMEOUT`). Construction is retried by the serve side when the
+    encoder is down (corpus-toolkit#226), and that retry happens inside a search: an encoder
+    that accepts the connection and never answers must cost that search seconds, not the
+    30 s an `/encode` of a long batch is allowed.
     """
     name = "remote"
 
-    def __init__(self, url: str, model: str | None = None, timeout: float = 30.0):
+    def __init__(self, url: str, model: str | None = None, timeout: float = 30.0,
+                 probe_timeout: float = 5.0):
         self.url = url.rstrip("/")
         self.timeout = timeout
-        info = self._call("/info", None)
+        self.probe_timeout = min(timeout, probe_timeout)
+        info = self._call("/info", None, timeout=self.probe_timeout)
         self.model = info.get("model")
         self.dim = int(info["dim"])
         if model and self.model and model != self.model:
@@ -138,19 +147,31 @@ class RemoteEmbedder:
                 f"built with {model!r} -- refusing to encode queries with a different "
                 "model than the vectors")
 
-    def _call(self, path: str, payload):
+    def _call(self, path: str, payload, timeout: float | None = None):
         data = json.dumps(payload).encode() if payload is not None else None
         req = urllib.request.Request(
             self.url + path, data=data,
             headers={"Content-Type": "application/json"},
             method="POST" if data else "GET")
-        with urllib.request.urlopen(req, timeout=self.timeout) as r:
+        with urllib.request.urlopen(req, timeout=timeout or self.timeout) as r:
             return json.loads(r.read())
 
-    def encode(self, texts):
+    def encode(self, texts, timeout: float | None = None):
+        """`timeout` overrides the 30 s default for one call; the serve side's load-time
+        dimension probe passes `probe_timeout`, because it runs inside a search too."""
         import numpy as np
-        out = self._call("/encode", {"texts": list(texts)})
+        out = self._call("/encode", {"texts": list(texts)}, timeout=timeout)
         return np.asarray(out["vectors"], dtype=np.float32)
+
+
+def _probe_timeout() -> float:
+    """CORPUS_SEMANTIC_PROBE_TIMEOUT in seconds; anything unparseable or non-positive is
+    the default, never an error raised out of a load attempt."""
+    try:
+        v = float(os.environ.get("CORPUS_SEMANTIC_PROBE_TIMEOUT") or 5.0)
+    except ValueError:
+        return 5.0
+    return v if v > 0 else 5.0
 
 
 def make_embedder(backend, dim, model=None):
@@ -166,7 +187,7 @@ def make_embedder(backend, dim, model=None):
         # only where the weights live moves.
         url = os.environ.get("CORPUS_SEMANTIC_ENCODER_URL")
         if url:
-            return RemoteEmbedder(url, model)
+            return RemoteEmbedder(url, model, probe_timeout=_probe_timeout())
         return SentenceTransformerEmbedder(model)
     # auto: prefer the transformer when a GPU is available, else the static model.
     #

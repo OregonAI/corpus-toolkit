@@ -729,6 +729,16 @@ class FileBackend:
         avail = getattr(self._semantic, "available", None)
         return bool(avail()) if avail else True
 
+    def _semantic_failed(self) -> bool:
+        """Whether the semantic ranker that just returned nothing FAILED, rather than found
+        nothing. The shipped module says so directly (`last_query_failed()`), which does not
+        depend on whether a retry happens to be due. A legacy module is asked available()
+        again, the only signal it has."""
+        flag = getattr(self._semantic, "last_query_failed", None)
+        if callable(flag):
+            return bool(flag())
+        return not self._semantic_available()
+
     def _doc_meta_row(self, con, doc_id):
         """One document's hit-shaped metadata, PLUS its resolved slug at META_SLUG.
 
@@ -810,8 +820,19 @@ class FileBackend:
             rank_chunks = getattr(self._semantic, "rank_chunks", None)
             sem_chunks = {h["doc_id"]: h for h in (rank_chunks(query, pool) or [])} \
                 if callable(rank_chunks) else {}
-            sem_order = (list(sem_chunks) if sem_chunks
-                         else list(self._semantic.rank(query, pool) or []))
+            if sem_chunks:
+                sem_order = list(sem_chunks)
+            elif callable(rank_chunks) and self._semantic_failed():
+                # Do not ask rank() to encode the same query again after it just failed.
+                sem_order = []
+            else:
+                sem_order = list(self._semantic.rank(query, pool) or [])
+            if not sem_order and self._semantic_failed():
+                # The encoder failed DURING this search (corpus-toolkit#226): the module
+                # said available() a moment ago, then had nothing to rank with. Serve the
+                # keyword ranking exactly as if it had been unavailable up front --
+                # mode="semantic" must not answer [] for words that are in the corpus.
+                use_sem = False
             # The semantic artifact is built without stubs, but one built before a stub was
             # added (or by a custom module) can still name one. Never a passage.
             stubs = {r[0] for r in con.execute(
@@ -830,7 +851,9 @@ class FileBackend:
                             self._has_tags(con, d, tags):
                         keep.append(d)
                 sem_order = keep
-            final = sem_order[:n] if mode == "semantic" else self._rrf([kw_order, sem_order])[:n]
+            final = (kw_order[:n] if not use_sem
+                     else sem_order[:n] if mode == "semantic"
+                     else self._rrf([kw_order, sem_order])[:n])
 
         terms = self._terms(query)
         out = []

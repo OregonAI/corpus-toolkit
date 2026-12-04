@@ -69,6 +69,33 @@ Ready throughout). `CORPUS_EMBEDDINGS_DIR` lets the artifact live outside the re
   clearing `CORPUS_SEMANTIC_DIR`.
 - Additive; with neither variable set nothing moves. The FTS cache key is unchanged.
 
+### Fixed — semantic search recovers when the encoder starts after the corpus (corpus-toolkit#226)
+
+A corpus whose first semantic load failed (the shared encoder not up yet, the artifact not
+mounted yet) cached that failure for the life of the process and served keyword-only until
+restarted, with nothing in the logs or in `corpus_overview` saying so. Found when a fresh
+Kubernetes deployment started the corpora before the encoder.
+
+- **Retried, when retrying can help**: a transient failure (encoder unreachable, artifact
+  not mounted yet) is retried by the first query after `CORPUS_SEMANTIC_RETRY_SECONDS`
+  (default 30), doubling per consecutive failure up to 300 s. A deterministic one
+  (`vectors/chunks length mismatch`, a dim or model-id mismatch, a missing library) is not
+  retried, so a stale artifact still costs one failed load, as before. The vectors are kept
+  once they load, so a retry is one `/info` and one one-text `/encode`, both on
+  `CORPUS_SEMANTIC_PROBE_TIMEOUT` (default 5 s). While one request retries, concurrent
+  requests serve keyword-only instead of waiting on it. A search whose encode fails is
+  served from the keyword ranking in every mode (it used to raise); three consecutive
+  failed searches drop the encoder until it is re-probed. The search layer learns of the
+  failure from the module's optional `last_query_failed()`, not by asking `available()`
+  again.
+- **Logged**: one `WARNING` per outage on the `corpus_toolkit.semantic` logger, `INFO` on
+  recovery.
+- **Reported**: `corpus_overview` gains `semantic: {available, reason, encoder_model}`
+  (plus `retrying` and `artifact_model` while unavailable). It reports cached state and
+  never loads the artifact or probes the encoder, so the overview stays cheap; before the
+  first search it says `not loaded yet`. Additive; the contract stays v1, but parity
+  tooling that diffs `corpus_overview` across builds sees the new key.
+
 ## v1.38.0 — 2026-11-19
 
 ### Changed — the corpora manifest lists `states-career-technical-education`
