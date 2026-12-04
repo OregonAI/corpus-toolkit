@@ -333,20 +333,153 @@ def test_the_info_probe_uses_the_short_timeout(monkeypatch):
     assert emb.timeout == 30.0, "the /encode timeout is unchanged"
 
 
+def test_the_load_time_dimension_probe_uses_the_short_timeout_too(monkeypatch):
+    """A load attempt is /info AND a one-text /encode. An encoder that answers /info but
+    hangs on /encode (warming up) must cost the searching request the probe timeout for
+    both, not 5 s + 30 s. A real query encode keeps the long timeout."""
+    seen = []
+
+    class _Resp:
+        def __init__(self, req):
+            self.req = req
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            if self.req.data is None:
+                return json.dumps({"model": MODEL, "dim": DIM}).encode()
+            n = len(json.loads(self.req.data)["texts"])
+            return json.dumps({"vectors": [[1.0] + [0.0] * (DIM - 1)] * n}).encode()
+
+    monkeypatch.setattr(embedders_mod.urllib.request, "urlopen",
+                        lambda req, timeout: seen.append((req.full_url, timeout)) or _Resp(req))
+    monkeypatch.setenv("CORPUS_SEMANTIC_ENCODER_URL", "http://encoder.invalid")
+    monkeypatch.setenv("CORPUS_SEMANTIC_PROBE_TIMEOUT", "2")
+    emb = search_mod._connect_embedder(
+        {"backend": "sentence-transformers", "model": MODEL, "dim": DIM})
+    assert seen == [("http://encoder.invalid/info", 2.0),
+                    ("http://encoder.invalid/encode", 2.0)]
+    emb.encode(["a real query"])
+    assert seen[-1] == ("http://encoder.invalid/encode", 30.0)
+
+
+# ------------------------------------------------------- deterministic failures, backoff
+
+def _write_mismatched_artifact(d):
+    _write_artifact(d)
+    np.save(d / "vectors.i8.npy", np.zeros((3, DIM), dtype=np.int8))   # 3 rows, 2 chunks
+
+
+def test_a_deterministic_artifact_failure_is_not_retried(tmp_path, encoder, monkeypatch, caplog):
+    """'vectors/chunks length mismatch' cannot heal. Retrying re-reads the whole matrix and
+    re-parses chunks.jsonl for nothing (hundreds of MB on the largest corpus)."""
+    caplog.set_level(logging.DEBUG, logger=LOGGER)
+    monkeypatch.setenv("CORPUS_SEMANTIC_RETRY_SECONDS", "0")
+    encoder.start()
+    d = tmp_path / "stale"
+    _write_mismatched_artifact(d)
+    calls = []
+    real = search_mod._load_artifact
+    monkeypatch.setattr(search_mod, "_load_artifact", lambda x: calls.append(x) or real(x))
+    clock = _Clock()
+    ix = _index(d, clock)
+
+    for _ in range(5):
+        assert ix.available() is False
+        clock.t += 3600
+    assert len(calls) == 1, f"a deterministic failure was retried {len(calls) - 1} times"
+    st = ix.status()
+    assert st["reason"] == "artifact could not be loaded (ValueError; not retried)"
+    assert st["retrying"] is False
+    (w,) = _warnings(caplog)
+    assert "NOT retried" in w.getMessage()
+
+
+def test_an_encoder_serving_another_model_is_not_reprobed(artifact, encoder, monkeypatch):
+    monkeypatch.setenv("CORPUS_SEMANTIC_RETRY_SECONDS", "0")
+    encoder.start()
+    meta = json.loads((artifact / "meta.json").read_text())
+    meta["model"] = "some-other-model"
+    (artifact / "meta.json").write_text(json.dumps(meta))
+    probes = []
+    real = search_mod._connect_embedder
+    monkeypatch.setattr(search_mod, "_connect_embedder", lambda m: probes.append(1) or real(m))
+    clock = _Clock()
+    ix = _index(artifact, clock)
+    for _ in range(4):
+        assert ix.available() is False
+        clock.t += 3600
+    assert len(probes) == 1
+    assert ix.status()["reason"] == "query encoder unavailable (ValueError; not retried)"
+
+
+def test_transient_failures_back_off_exponentially_to_a_ceiling(artifact, encoder, monkeypatch):
+    monkeypatch.setenv("CORPUS_SEMANTIC_RETRY_SECONDS", "30")
+    clock = _Clock()
+    ix = _index(artifact, clock)
+    waits = []
+    for _ in range(6):
+        assert ix.available() is False
+        waits.append(ix._retry_at - clock.t)
+        clock.t = ix._retry_at
+    assert waits == [30, 60, 120, 240, 300, 300]
+    assert ix.status()["retrying"] is True
+
+    encoder.start()
+    assert ix.available() is True
+    assert ix._failures == 0, "recovery resets the backoff"
+
+
+def test_a_retry_in_progress_does_not_stall_concurrent_searches(artifact, monkeypatch):
+    """Only the first load blocks other callers. While one request retries (holding the
+    lock across network I/O), another must answer keyword-only at once, not queue."""
+    monkeypatch.setenv("CORPUS_SEMANTIC_RETRY_SECONDS", "0")
+    ix = _index(artifact, _Clock())
+    assert ix.available() is False          # first load: encoder unreachable
+    assert ix._lock.acquire()               # another request is mid-retry
+    try:
+        done = threading.Event()
+        result = []
+        t = threading.Thread(target=lambda: (result.append(ix.rank("q", 2)), done.set()))
+        t.start()
+        assert done.wait(2), "a search queued behind a retry in progress"
+        assert result == [[]]
+    finally:
+        ix._lock.release()
+
+
 # ------------------------------------------------------- corpus_overview and search_corpus
 
 def test_corpus_overview_reports_semantic_and_follows_recovery(corpus, encoder, monkeypatch):
     monkeypatch.setenv("CORPUS_SEMANTIC_RETRY_SECONDS", "0")
+    calls = []
+    real = search_mod._load_artifact
+    monkeypatch.setattr(search_mod, "_load_artifact", lambda d: calls.append(d) or real(d))
     fw = CorpusFramework(load_config(str(corpus / "_meta" / "corpus.yml")))
 
+    # corpus_overview never loads or probes: it is the cheap front door a gateway fans out
+    # under a deadline.
     sem = fw.corpus_overview()["semantic"]
-    assert sem["available"] is False
-    assert sem["reason"].startswith("query encoder unavailable")
+    assert sem == {"available": False, "encoder_model": None,
+                   "reason": "not loaded yet (loads on the first search)"}
+    assert calls == [], "corpus_overview loaded the artifact"
+
     # Keyword-only meanwhile: the semantic match has no keyword overlap, so it is absent.
     hits = fw.backend.search("public records", mode="hybrid")
     assert "ors-2.020" not in [h["id"] for h in hits]
+    sem = fw.corpus_overview()["semantic"]
+    assert sem["available"] is False
+    assert sem["reason"].startswith("query encoder unavailable")
+    assert sem["retrying"] is True
+    assert fw.corpus_overview()["semantic"] == sem, \
+        "the semantic block must not change between calls (parity tooling diffs it)"
 
     encoder.start()
+    hits = fw.backend.search("public records", mode="hybrid")
     sem = fw.corpus_overview()["semantic"]
     assert sem == {"available": True, "reason": None, "encoder_model": MODEL}
     hits = fw.backend.search("public records", mode="hybrid")

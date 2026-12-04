@@ -56,15 +56,22 @@ Until corpus-toolkit#226 that failure was also **permanent**: the first failed l
 cached for the life of the process, so a corpus that started before its encoder served
 keyword-only until restarted, even once the encoder answered. Now:
 
-- **Retried.** The first query after `CORPUS_SEMANTIC_RETRY_SECONDS` (default `30`) tries
-  again. The vectors are kept once they load, so a retry is one encoder probe. The `/info`
-  probe has its own short timeout, `CORPUS_SEMANTIC_PROBE_TIMEOUT` (default `5` s), because
-  it runs inside a search. An encoder that fails mid-search is dropped the same way and
-  re-probed after the interval; that search is served from the keyword ranking.
+- **Retried, if it can heal.** A transient failure (encoder unreachable, artifact not
+  mounted yet) is retried by the first query after `CORPUS_SEMANTIC_RETRY_SECONDS` (default
+  `30`), doubling per consecutive failure up to 300 s. A deterministic one — `vectors/chunks
+  length mismatch`, a dim mismatch, the encoder serving another model, numpy or
+  sentence-transformers missing — is **not** retried: it needs a rebuild or redeploy, and
+  retrying would re-read the whole matrix each time. The vectors are kept once they load, so
+  a retry is one `/info` and one one-text `/encode`, both on the short
+  `CORPUS_SEMANTIC_PROBE_TIMEOUT` (default `5` s), because it runs inside a search. While one
+  request retries, concurrent ones serve keyword-only rather than wait for it. An encoder
+  that fails mid-search is dropped and re-probed after the interval; that search is served
+  from the keyword ranking.
 - **Logged.** One `WARNING` on the `corpus_toolkit.semantic` logger when an outage starts
   (directory, stage, full cause); `INFO` when it ends. Retries in between log at `DEBUG`.
 - **Reported.** `corpus_overview` returns `semantic: {available, reason, encoder_model}`
-  (see the interface contract).
+  (see the interface contract). It is the cached state — the overview never loads or
+  probes — so before the first search it says `not loaded yet`.
 
 Corpora that enable this should still assert `available()` in their healthcheck rather than
 trusting that a green container means semantic search is running.

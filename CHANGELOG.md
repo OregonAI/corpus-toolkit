@@ -11,14 +11,22 @@ mounted yet) cached that failure for the life of the process and served keyword-
 restarted, with nothing in the logs or in `corpus_overview` saying so. Found when a fresh
 Kubernetes deployment started the corpora before the encoder.
 
-- **Retried**: the first query after `CORPUS_SEMANTIC_RETRY_SECONDS` (default 30) tries
-  again; the vectors are kept once they load, so a retry is one encoder probe. The encoder's
-  `/info` probe uses `CORPUS_SEMANTIC_PROBE_TIMEOUT` (default 5 s). An encoder that fails
-  during a search degrades that search to keyword (it used to raise) and is re-probed.
+- **Retried, when retrying can help**: a transient failure (encoder unreachable, artifact
+  not mounted yet) is retried by the first query after `CORPUS_SEMANTIC_RETRY_SECONDS`
+  (default 30), doubling per consecutive failure up to 300 s. A deterministic one
+  (`vectors/chunks length mismatch`, a dim or model-id mismatch, a missing library) is not
+  retried, so a stale artifact still costs one failed load, as before. The vectors are kept
+  once they load, so a retry is one `/info` and one one-text `/encode`, both on
+  `CORPUS_SEMANTIC_PROBE_TIMEOUT` (default 5 s). While one request retries, concurrent
+  requests serve keyword-only instead of waiting on it. An encoder that fails during a
+  search degrades that search to keyword (it used to raise) and is re-probed.
 - **Logged**: one `WARNING` per outage on the `corpus_toolkit.semantic` logger, `INFO` on
   recovery.
-- **Reported**: `corpus_overview` gains `semantic: {available, reason, encoder_model}`.
-  Additive; the contract stays v1.
+- **Reported**: `corpus_overview` gains `semantic: {available, reason, encoder_model}`
+  (plus `retrying` and `artifact_model` while unavailable). It reports cached state and
+  never loads the artifact or probes the encoder, so the overview stays cheap; before the
+  first search it says `not loaded yet`. Additive; the contract stays v1, but parity
+  tooling that diffs `corpus_overview` across builds sees the new key.
 
 ## v1.38.0 — 2026-11-19
 

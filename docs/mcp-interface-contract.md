@@ -28,11 +28,15 @@ so in its own response, so this is where the degrade is visible. `available: fal
 `reason` naming the stage that failed and the exception type — `artifact could not be loaded
 (…)`, `query encoder unavailable (…)`, `query encoder failed during a search (…)`, or `this
 corpus configures no semantic_search_module` — never the full message, which can carry an
-internal encoder address. While unavailable, the shipped module also reports
-`retry_in_seconds` and, once the vectors have loaded, `artifact_model`. A failed load is
-retried, so `false` is a current state, not a verdict for the life of the server. A
-corpus-supplied module without `status()` is reported from its `available()`, with no
-reason. Additive; the contract stays v1.
+internal encoder address. A deterministic failure's reason ends `; not retried`. While
+unavailable, the shipped module also reports `retrying` (false once a failure is known not
+to heal without a restart) and, once the vectors have loaded, `artifact_model`. The block is
+the **cached** state: `corpus_overview` never loads the artifact or probes the encoder, so
+before this server's first search it reads `not loaded yet (loads on the first search)`. It
+holds nothing that changes from call to call. A transient failure is retried, so `false` is
+a current state, not a verdict for the life of the server. A corpus-supplied module without
+`status()` is reported from its `available()`, with no reason (or the exception type, if
+`available()` raises). Additive; the contract stays v1.
 
 ### `search_corpus(query, doc_type?, issuing_body?, limit?, mode?, jurisdiction?, tags?)`
 Full-corpus search. Returns a ranked **list** of hits with `id`, `title`,

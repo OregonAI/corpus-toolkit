@@ -124,7 +124,8 @@ class RemoteEmbedder:
     against the artifact by the caller. A remote encoder quietly running a different
     model than the vectors were built with is the one failure this must not have.
 
-    The `/info` probe has its own, SHORT timeout (`probe_timeout`, default 5 s, env
+    The `/info` probe, and the serve side's one-text dimension probe that follows it, have
+    their own SHORT timeout (`probe_timeout`, default 5 s, env
     `CORPUS_SEMANTIC_PROBE_TIMEOUT`). Construction is retried by the serve side when the
     encoder is down (corpus-toolkit#226), and that retry happens inside a search: an encoder
     that accepts the connection and never answers must cost that search seconds, not the
@@ -136,7 +137,8 @@ class RemoteEmbedder:
                  probe_timeout: float = 5.0):
         self.url = url.rstrip("/")
         self.timeout = timeout
-        info = self._call("/info", None, timeout=min(timeout, probe_timeout))
+        self.probe_timeout = min(timeout, probe_timeout)
+        info = self._call("/info", None, timeout=self.probe_timeout)
         self.model = info.get("model")
         self.dim = int(info["dim"])
         if model and self.model and model != self.model:
@@ -154,9 +156,11 @@ class RemoteEmbedder:
         with urllib.request.urlopen(req, timeout=timeout or self.timeout) as r:
             return json.loads(r.read())
 
-    def encode(self, texts):
+    def encode(self, texts, timeout: float | None = None):
+        """`timeout` overrides the 30 s default for one call; the serve side's load-time
+        dimension probe passes `probe_timeout`, because it runs inside a search too."""
         import numpy as np
-        out = self._call("/encode", {"texts": list(texts)})
+        out = self._call("/encode", {"texts": list(texts)}, timeout=timeout)
         return np.asarray(out["vectors"], dtype=np.float32)
 
 

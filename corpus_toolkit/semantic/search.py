@@ -40,11 +40,13 @@ FAILURE DEGRADES, BUT IS NO LONGER SILENT OR PERMANENT (corpus-toolkit#226). Eve
 error is still swallowed -- `available()` returns False and search_corpus serves keyword-only
 rather than failing -- but three things changed:
 
-  * A failed load is RETRIED. It used to be cached for the life of the process, so a corpus
-    that started before its encoder served keyword-only until someone restarted it, even
-    with the encoder answering. Now the next query after `CORPUS_SEMANTIC_RETRY_SECONDS`
-    (default 30) tries again. Only the failed half is retried: an artifact that loaded is
-    kept, and only the encoder is re-probed.
+  * A TRANSIENT failed load is RETRIED. It used to be cached for the life of the process,
+    so a corpus that started before its encoder served keyword-only until someone restarted
+    it, even with the encoder answering. Now the next query after
+    `CORPUS_SEMANTIC_RETRY_SECONDS` (default 30, doubling per consecutive failure up to
+    MAX_RETRY_SECONDS) tries again. Only the failed half is retried: an artifact that loaded
+    is kept, and only the encoder is re-probed. A deterministic failure (a mismatch, a
+    missing library) is not retried; see `_is_deterministic`.
   * The fallback is LOGGED, once per outage, as a WARNING on the `corpus_toolkit.semantic`
     logger, and recovery is logged at INFO.
   * The state is REPORTED: `status()` -> {available, reason, encoder_model}, which
@@ -70,6 +72,24 @@ log = logging.getLogger("corpus_toolkit.semantic")
 # How long a failed load waits before the next query tries again (corpus-toolkit#226).
 RETRY_ENV = "CORPUS_SEMANTIC_RETRY_SECONDS"
 DEFAULT_RETRY_SECONDS = 30.0
+# Each consecutive transient failure doubles the wait, up to this ceiling (or the base
+# interval, if an operator set that higher). An encoder down for 20 minutes is probed about
+# eight times, not forty.
+MAX_RETRY_SECONDS = 300.0
+
+# A load error of one of these types is DETERMINISTIC: the same inputs fail the same way on
+# every attempt, so a retry re-does the expensive part (np.load of the matrix, a parse of
+# chunks.jsonl, a local model load) for nothing. "vectors/chunks length mismatch", a dim
+# mismatch, the remote encoder serving another model, and a missing numpy or
+# sentence-transformers all land here. They are not retried; fixing one needs a rebuild or
+# a redeploy, which restarts the process anyway -- the pre-#226 behaviour for exactly these.
+# json.JSONDecodeError is a ValueError but is NOT on this list: a proxy answering /info
+# with an HTML page while the encoder warms up is transient.
+_DETERMINISTIC = (ValueError, KeyError, ImportError)
+
+
+def _is_deterministic(e: BaseException) -> bool:
+    return isinstance(e, _DETERMINISTIC) and not isinstance(e, json.JSONDecodeError)
 
 
 def retry_seconds() -> float:
@@ -178,7 +198,13 @@ def _connect_embedder(meta: dict):
 
     # A dim mismatch means the query encoder and the vectors disagree, which produces
     # confident nonsense rather than an error. Fail closed to keyword-only instead.
-    probe = embedder.encode(["dimension probe"])[0]
+    #
+    # The probe runs inside a search when this is a retry, so a remote encoder gets the
+    # same short timeout as its /info probe: one that answers /info but hangs on /encode
+    # (still warming up, CPU-starved) must cost seconds, not the 30 s /encode default.
+    probe_timeout = getattr(embedder, "probe_timeout", None)
+    probe = (embedder.encode(["dimension probe"], timeout=probe_timeout)
+             if probe_timeout else embedder.encode(["dimension probe"]))[0]
     if len(probe) != meta["dim"]:
         raise ValueError(
             f"query encoder produces dim {len(probe)} but the artifact is dim "
@@ -224,11 +250,24 @@ class SemanticIndex:
     RETRIED, NOT CACHED FOREVER (corpus-toolkit#226). A failed load used to be remembered
     for the life of the process. In a fresh Kubernetes deployment the corpora started
     before the shared encoder, and every one of them served keyword-only -- with the
-    encoder up and answering -- until it was restarted. Now a failure is remembered for
-    `retry_seconds()` and the first query after that tries again. The artifact half is kept
-    once it loads, so a retry costs one encoder probe, not a re-read of the matrix. An
-    encoder that fails DURING a search is treated the same way: that search degrades to
-    keyword and the encoder is re-probed after the interval.
+    encoder up and answering -- until it was restarted. Now a TRANSIENT failure (encoder
+    unreachable, artifact not mounted yet) is remembered for `retry_seconds()`, doubling
+    on each consecutive failure up to MAX_RETRY_SECONDS, and the first query after that
+    tries again. A DETERMINISTIC failure (`_is_deterministic`: a mismatch, a missing
+    library) is not retried at all. The artifact half is kept once it loads, so a retry
+    costs one encoder round trip (/info plus a one-text /encode, both on the short probe
+    timeout), not a re-read of the matrix.
+
+    A retry happens on the request path, so it must not stall OTHER requests: while one
+    request is retrying, concurrent ones do not wait on the lock -- they serve keyword-only,
+    as they would have a moment earlier. Only the very first load blocks concurrent callers,
+    as it always did. `status()` never loads or probes; it reports the cached state.
+
+    AN ENCODER THAT FAILS DURING A SEARCH degrades that search to keyword-only, and
+    `last_query_failed()` tells the caller so without asking `available()` again. One
+    failure does not drop the encoder: it is dropped (and re-probed after the interval)
+    after ENCODER_FAILURES_TO_DROP consecutive failed searches, so one slow /encode under
+    load does not turn semantic search off for the whole pod.
 
     STILL SWALLOWED -- the caller must degrade to keyword rather than 500 -- but not
     silent: the first failure of an outage is a WARNING naming the directory and the full
@@ -240,14 +279,20 @@ class SemanticIndex:
     # Injected so tests can move time forward without sleeping.
     _clock = staticmethod(time.monotonic)
 
+    # Consecutive failed searches before a loaded encoder is dropped and re-probed.
+    ENCODER_FAILURES_TO_DROP = 3
+
     def __init__(self, directory):
         self._dir = Path(directory)
         self._index = "unset"        # "unset" -> not tried; None -> unavailable; tuple -> loaded
         self._artifact = None        # (np, vecs, doc_ids, meta, rows) once that half loads
         self._reason: str | None = None
         self._retry_at = 0.0
+        self._failures = 0           # consecutive failed load attempts, for the backoff
+        self._search_failures = 0    # consecutive failed searches on the loaded encoder
         self._warned = False
         self._lock = threading.Lock()
+        self._tls = threading.local()
 
     def _due(self) -> bool:
         return self._index == "unset" or (
@@ -255,11 +300,20 @@ class SemanticIndex:
 
     def _loaded(self):
         idx = self._index
-        if isinstance(idx, tuple) or not self._due():
-            return idx if isinstance(idx, tuple) else None
-        with self._lock:
+        if isinstance(idx, tuple):
+            return idx
+        if not self._due():
+            return None
+        # The first load blocks concurrent callers, as it always has. A RETRY does not: if
+        # another request is already retrying, this one serves keyword-only now instead of
+        # queueing behind that request's network I/O.
+        if not self._lock.acquire(blocking=idx == "unset"):
+            return None
+        try:
             if self._due():
                 self._index = self._attempt()
+        finally:
+            self._lock.release()
         idx = self._index
         return idx if isinstance(idx, tuple) else None
 
@@ -280,44 +334,68 @@ class SemanticIndex:
                      self._dir, getattr(embedder, "model", None))
         self._reason = None
         self._warned = False
+        self._failures = 0
+        self._search_failures = 0
         return (np, vecs, doc_ids, embedder, meta, rows)
 
-    def _fail(self, stage: str, e: BaseException) -> None:
-        interval = retry_seconds()
+    def _fail(self, stage: str, e: BaseException, *, transient: bool = False) -> None:
+        """Record a failed load. `transient=True` forces a retry whatever the type: an
+        encoder that passed its probes and then failed a search has proved it can work."""
+        self._failures += 1
+        if not transient and _is_deterministic(e):
+            self._reason = f"{stage} ({type(e).__name__}; not retried)"
+            self._retry_at = float("inf")
+            # Always a WARNING: this is the last line this process will log about it.
+            log.warning("semantic search unavailable (%s): %s: %s: %s -- serving "
+                        "keyword-only; this failure is deterministic and is NOT retried "
+                        "-- fix the artifact or encoder and restart", self._dir, stage,
+                        type(e).__name__, e)
+            self._warned = True
+            return
+        base = retry_seconds()
+        interval = min(base * 2 ** min(self._failures - 1, 16), max(base, MAX_RETRY_SECONDS))
         self._reason = f"{stage} ({type(e).__name__})"
         self._retry_at = self._clock() + interval
         if not self._warned:
-            # ONE WARNING PER OUTAGE. A retry every 30 s that logged every time would bury
-            # the one line that says when it started; recovery is logged at INFO and the
-            # next outage warns again.
+            # ONE WARNING PER OUTAGE. A retry that logged every time would bury the one
+            # line that says when it started; recovery is logged at INFO and the next
+            # outage warns again.
             log.warning("semantic search unavailable (%s): %s: %s: %s -- serving "
-                        "keyword-only, retrying every %gs", self._dir, stage,
-                        type(e).__name__, e, interval)
+                        "keyword-only, retrying in %gs and backing off", self._dir,
+                        stage, type(e).__name__, e, interval)
             self._warned = True
         else:
-            log.debug("semantic search still unavailable (%s): %s: %s",
-                      self._dir, type(e).__name__, e)
+            log.debug("semantic search still unavailable (%s): %s: %s -- next try in %gs",
+                      self._dir, type(e).__name__, e, interval)
 
     def _encoder_failed(self, e: BaseException) -> None:
         """The encoder answered at load and failed mid-search: drop it, keep the vectors."""
         with self._lock:
             self._index = None
-            self._fail("query encoder failed during a search", e)
+            self._fail("query encoder failed during a search", e, transient=True)
 
     def available(self) -> bool:
         return self._loaded() is not None
 
     def status(self) -> dict:
-        """What `corpus_overview` reports under `semantic`. Probes when a probe is due, so
-        an agent's first call learns the real state rather than "not tried yet"."""
-        idx = self._loaded()
-        if idx is not None:
+        """What `corpus_overview` reports under `semantic`: the CACHED state. Never loads
+        the artifact or probes the encoder -- corpus_overview is the cheap, constant-time
+        front door a gateway fans out under a deadline, and must not pay a matrix load or
+        depend on encoder health. Nor does it carry anything that changes from one call to
+        the next (no countdown), so the response stays comparable across calls.
+
+        Before the first search `available` is False with reason "not loaded yet"; the
+        first search loads, and the next overview reports what happened."""
+        idx = self._index
+        if isinstance(idx, tuple):
             embedder, meta = idx[3], idx[4]
             return {"available": True, "reason": None,
                     "encoder_model": getattr(embedder, "model", None) or meta.get("model")}
+        if idx == "unset":
+            return {"available": False, "encoder_model": None,
+                    "reason": "not loaded yet (loads on the first search)"}
         out = {"available": False, "reason": self._reason or "not loaded",
-               "encoder_model": None,
-               "retry_in_seconds": round(max(0.0, self._retry_at - self._clock()), 1)}
+               "encoder_model": None, "retrying": self._retry_at != float("inf")}
         if self._artifact is not None:
             out["artifact_model"] = self._artifact[3].get("model")
         return out
