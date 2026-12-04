@@ -13,6 +13,8 @@ from typing import NamedTuple
 
 import yaml
 
+from corpus_toolkit.sources import pacing as pacing_mod
+
 
 @dataclasses.dataclass
 class ContentRoot:
@@ -192,6 +194,9 @@ class CorpusConfig:
     coverage_warn_threshold: float
     raw: dict
     siblings: list[Sibling] = dataclasses.field(default_factory=list)
+    # `drift_pacing:` -- per-host interval, retry and waiting budget for the drift detector's
+    # fetches (corpus-toolkit#224). Defaults when absent; see corpus_toolkit.sources.pacing.
+    drift_pacing: "pacing_mod.Pacing" = dataclasses.field(default_factory=lambda: pacing_mod.Pacing())
 
     def sibling(self, sibling_id: str) -> Sibling | None:
         return next((s for s in self.siblings if s.id == sibling_id), None)
@@ -1561,6 +1566,7 @@ def load(config_path: str | Path) -> CorpusConfig:
         tools_module=plugins.get("tools_module"),
         index_headings=_validated_index_headings(raw.get("index_headings")),
         volatile_patterns=_validated_volatile_patterns(raw.get("volatile_patterns")),
+        drift_pacing=pacing_mod.validated_pacing(raw.get("drift_pacing")),
         issuing_body_registry=_resolve(root, plugins.get("issuing_body_registry")),
         issuing_body_registry_key=plugins.get("issuing_body_registry_key", "entries"),
         issuing_body_profiles=_resolve(root, plugins.get("issuing_body_profiles")),

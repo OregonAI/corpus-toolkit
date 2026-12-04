@@ -513,6 +513,22 @@ Regexes over the **raw bytes**, applied on the HTML/XML path only, compiled at c
 an invalid or empty one fails the load by name rather than becoming a silent no-op. Declaring
 none changes nothing: hashes are byte-identical to v1.25.0.
 
+**Optional: pace the drift detector** (corpus-toolkit#224, ADR-0021). The defaults suit most
+corpora; declare only what you change.
+
+```yaml
+drift_pacing:
+  min_interval: 1.0        # seconds between request starts to one host (default 1.0; 0 = off)
+  hosts:                   # per-host override, bare hostnames, same unit
+    multco.us: 3.0
+  max_retries: 3           # retries per source after a 429 / 503 with Retry-After (0-20)
+  host_budget: 300         # seconds of waiting per host per run before it is skipped
+```
+
+A source still throttled after the retries is outcome `rate_limited` ("could not check"), reported
+as `rate-limited by <host>: N source(s)`, counted toward the 20% red line, and never `changed` or
+gone. Unknown keys fail the config load.
+
 **Keep them narrow, and read the breadth line in the run output.** Every run reports how much
 each pattern removed, in bytes and as a share of what it fetched, and warns above 10%. A
 pattern wide enough to swallow the body — `<main>.*</main>` — deletes content before hashing,

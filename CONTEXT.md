@@ -73,7 +73,8 @@ _Avoid_: bulk finding, group issue — both read as a diagnosis of the group
 
 **Source outcome** — the classification `source-outcomes.json` records for every source a
 drift run had in scope: `changed`, `unchanged`, `no_baseline`, `fetch_failed`,
-`unreadable_json`, or `watch_path_missing`. Introduced because `changed-sources.tsv`
+`unreadable_json`, or `watch_path_missing` (plus `archive_unreadable`, and `rate_limited` on a run
+whose host throttled it: could not check, ADR-0021). Introduced because `changed-sources.tsv`
 reports only `changed` — a source that was compared and held still, one whose fetch
 failed, and one out of this run's scope were all equally absent from any artifact, so a
 run in which every fetch failed and a run with no drift wrote the same empty file

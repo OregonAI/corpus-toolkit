@@ -2,6 +2,36 @@
 
 Release notes for `corpus-toolkit`, the shared platform every OregonAI corpus pins.
 
+## Unreleased
+
+### Added — the drift detector paces itself per host and treats a 429 as "could not check" (corpus-toolkit#224, ADR-0021)
+
+oregon-counties' 2026-12-02 run had 776 Multnomah sources refused with 429 after the first 20 and
+went red as a "systemic fetch failure". The detector had no interval, no 429 handling and no
+`Retry-After` reading (the ingest `Fetcher` had them; the detector's transport is separate on purpose).
+
+- **`drift_pacing:` in `_meta/corpus.yml`** (all keys optional, validated at load): `min_interval`
+  (default 1 s between request starts to one host), `hosts` (per-host override, 0 = off),
+  `max_retries` (default 3), `host_budget` (default 300 s of waiting per host per run). Hosts do not
+  wait on each other's interval. **Every drift run is slower by this interval** wherever consecutive
+  sources share a host: at most N x 1 s (3,447 sources: 57 min worst case, about 8 min on a
+  800-source host at 0.4 s responses). Set `min_interval` lower to trade politeness for time.
+- **429, and 503 with `Retry-After`, are retried**: `Retry-After` in seconds or HTTP-date, else
+  5/10/20/40/60 s backoff; a `Retry-After` over 120 s gives the host up for the run. A host that
+  spends its budget, or leaves two sources in a row out of retries, is skipped without further
+  requests. A 429 doubles that host's interval for the rest of the run (cap 30 s). `Retry-After`
+  is logged.
+- **New outcome `rate_limited`**: a source the host refused (or that was skipped) is "could not
+  check", never `changed`, gone or `fetch_failed`, and is not seeded or baselined. The run says
+  `rate-limited by <host>: N source(s)` in the log, a `::warning` and `last_run.red_reasons`; it counts
+  toward the 20% red line together with failures (named as rate-limiting, not "systemic fetch
+  failure"). Its access-failure streak is held. `source-outcomes.json` (`totals`, per group),
+  `drift-state.json` (`last_run.totals.rate_limited`, `last_run.rate_limited_hosts`) and `DRIFT.md`
+  carry it **only on a run that had one**: other runs write the same bytes as before, and a v1.38.0
+  state file loads unchanged. A consumer that switches on `outcome` should expect the new value.
+- Every run prints a `PACING:` line naming what it used. `changes.fetch` called outside `main` is
+  paced with the defaults.
+
 ## v1.38.0 — 2026-11-19
 
 ### Changed — the corpora manifest lists `states-career-technical-education`

@@ -111,6 +111,12 @@ Rotation needs `drift-state.json` COMMITTED between runs; a job that never commi
 the same N sources every time. `--check-robots`
 is not narrowed by it; `--record-baseline` applies to the sources checked only.
 
+PACING AND RATE LIMITS (corpus-toolkit#224, ADR-0021). Requests are paced per host and a 429 (or
+503 with `Retry-After`) is waited out and retried, from `drift_pacing:` in `_meta/corpus.yml`
+(`corpus_toolkit.sources.pacing`). A source the host still refuses is outcome `rate_limited`:
+could not check, never changed or gone, reported as `rate-limited by <host>: N source(s)`, counted
+toward the >20% red line with the failures, its access-failure streak held.
+
 Exit codes: 0 on a run that could do its job — drift is a signal, not an error. 1 when a
 fetch fails under `--strict`; when failures are systemic (>20% of fetches); when the scope
 came out empty so nothing was checked; when a manifest rewrite was refused; and,
@@ -141,7 +147,7 @@ from corpus_toolkit.config import (iter_manifest_sources,
                                    validate_watch_declarations)
 from corpus_toolkit.repo import (ArchiveUnreadable, WatchedDocumentUnreadable,
                                  WatchedPathMissing, ZIP_MEMBER_FORMATS, content_hash)
-from corpus_toolkit.sources import drift_report, tls
+from corpus_toolkit.sources import drift_report, pacing, tls
 
 # The header is the conventional crawler form (ADR-0019): colorado.gov's firewall refuses an
 # agent without the `Mozilla/5.0` prefix. Robots directives are NOT matched on the header but
@@ -231,13 +237,37 @@ def _http_client():
     return _client
 
 
+# The run's per-host pacer (corpus-toolkit#224), built from the corpus's `drift_pacing:` by
+# `main` BEFORE the first fetch via `configure_pacing`. A caller that uses `fetch` without
+# `main` gets the defaults, lazily: the same politeness, not a bare unpaced loop.
+_pacer = None
+
+
+def configure_pacing(config: "pacing.Pacing") -> "pacing.HostPacer":
+    global _pacer
+    _pacer = pacing.HostPacer(config)
+    return _pacer
+
+
+def _get_pacer() -> "pacing.HostPacer":
+    global _pacer
+    if _pacer is None:
+        _pacer = pacing.HostPacer(pacing.Pacing())
+    return _pacer
+
+
 def fetch(url: str) -> bytes:
     """Fetch over HTTP/2 where the host offers it, HTTP/1.1 where it does not.
 
     httpx negotiates via ALPN, so a host that only speaks HTTP/1.1 is unaffected -- this
     ADDS a protocol rather than requiring one.
+
+    Paced per host, and a 429 (or 503 with `Retry-After`) is waited out and retried a bounded
+    number of times (`corpus_toolkit.sources.pacing`). A source the host still refuses raises
+    `pacing.RateLimited`, which `main` reports as "could not check", never as a failed fetch,
+    a change or a withdrawal.
     """
-    resp = _http_client().get(url)
+    resp = _get_pacer().get(url, lambda u: _http_client().get(u))
     resp.raise_for_status()
     return resp.content
 
@@ -439,6 +469,12 @@ def _update_access_failures(prior: dict[tuple[str, str], AccessFailureRecord],
             streak = (existing.consecutive_failures if existing else 0) + 1
             first_failed = existing.first_failed_at if existing else today.isoformat()
             state[key] = AccessFailureRecord(o.group, o.id, streak, first_failed)
+        elif o.outcome == RATE_LIMITED:
+            # HELD (corpus-toolkit#224): the host throttled us, so this run learned nothing
+            # about the source. Advancing the streak would escalate a source for our own
+            # request rate (ADR 0013 reads a streak as "this source fails"); clearing it
+            # would forget a real failure the throttle merely hid.
+            continue
         else:
             state.pop(key, None)
     for key in list(state):
@@ -825,6 +861,13 @@ class SourceOutcome(NamedTuple):
 
 OUTCOMES = ("changed", "unchanged", "no_baseline", "fetch_failed",
             "unreadable_json", "watch_path_missing", "archive_unreadable")
+RATE_LIMITED = "rate_limited"
+"""An eighth outcome (corpus-toolkit#224), kept OUT of `OUTCOMES` on purpose: the source's host
+throttled us (429, or 503 with `Retry-After`) past the retries, or had already been given up on
+this run, so the source was NOT checked. Not `fetch_failed` (nothing is known about the source
+or the host's health), never `changed`, never gone. It appears in `source-outcomes.json`'s
+`totals` and per-group tallies ONLY on a run that had one, so a run with no 429 writes the same
+bytes as before; absent means zero."""
 """The outcome vocabulary, declared once (corpus-toolkit#160).
 
 A tuple rather than six string literals scattered across the builder, the docstrings and the
@@ -888,13 +931,15 @@ def _source_outcomes_report(outcomes: list[SourceOutcome], n_total: int,
         raise RuntimeError(
             f"source-outcomes: {len(outcomes)} outcomes for {n_total} in-scope sources — "
             f"a fetch-loop branch appended no outcome")
-    totals = {"total": n_total, **{o: 0 for o in OUTCOMES}}
+    any_limited = any(o.outcome == RATE_LIMITED for o in outcomes)
+    names = OUTCOMES + ((RATE_LIMITED,) if any_limited else ())
+    totals = {"total": n_total, **{o: 0 for o in names}}
     groups: dict[str, dict] = {}
     for o in outcomes:
         if o.outcome not in totals:
             raise RuntimeError(f"source-outcomes: unknown outcome {o.outcome!r} for {o.id}")
         totals[o.outcome] += 1
-        g = groups.setdefault(o.group, {"checked": 0, **{n: 0 for n in OUTCOMES}})
+        g = groups.setdefault(o.group, {"checked": 0, **{n: 0 for n in names}})
         g["checked"] += 1
         g[o.outcome] += 1
     report = {
@@ -1010,12 +1055,18 @@ class RunVerdict(NamedTuple):
     watch_failed: int
     unreadable: int
     archive_unreadable: int
+    # corpus-toolkit#224. `rate_limited_systemic`: failed + rate-limited sources together are
+    # over 20% of the fetches, i.e. a large part of the run went UNCHECKED. It is red for the
+    # reason `systemic` is, but it names what happened ("rate-limited by <host>: N") instead
+    # of calling a throttle an outage. `rate_limited_text` is that sentence.
+    rate_limited_systemic: bool = False
+    rate_limited_text: str = ""
 
     @property
     def red(self) -> bool:
         return bool(self.strict_failed or self.systemic or self.nothing_checked
                     or self.refused_write or self.watch_failed or self.unreadable
-                    or self.archive_unreadable)
+                    or self.archive_unreadable or self.rate_limited_systemic)
 
     def reasons(self) -> list[str]:
         out = []
@@ -1023,6 +1074,9 @@ class RunVerdict(NamedTuple):
             out.append("a fetch failed under --strict")
         if self.systemic:
             out.append("systemic fetch failure (>20% of fetches failed: an outage or a block)")
+        if self.rate_limited_systemic:
+            out.append(f"{self.rate_limited_text} — over 20% of the run could not be "
+                       f"checked, so it is not a clean run")
         if self.nothing_checked:
             out.append("nothing was in scope, so nothing was checked")
         if self.refused_write:
@@ -1156,11 +1210,25 @@ def main():
                   f"reported ({args.limit} applies to source fetches only).")
         return _report_robots(config, args.group)
 
+    configure_pacing(config.drift_pacing)
+    pc = config.drift_pacing
+    print(f"PACING: at least {pc.min_interval:g}s between requests to one host"
+          + (f" (overrides: {', '.join(f'{h} {v:g}s' for h, v in sorted(pc.hosts.items()))})"
+             if pc.hosts else "")
+          + f"; a 429 (or 503 with Retry-After) is retried up to {pc.max_retries}x, at most "
+            f"{pc.host_budget:g}s of waiting per host; a host that keeps refusing is skipped "
+            f"for the rest of the run (set `drift_pacing:` in _meta/corpus.yml to change).")
+
     patterns = config.volatile_patterns
     pattern_hits = [0] * len(patterns)
     pattern_bytes = [0] * len(patterns)
     n_normalizable = normalizable_bytes = n_normalizable_in_scope = 0
     changed, failed, watch_failed, unreadable, archive_unreadable = [], [], [], [], []
+    # corpus-toolkit#224: sources whose host throttled us. host -> count, and the longest
+    # `Retry-After` the host sent, so the summary can name both.
+    rate_limited: list[str] = []
+    rate_limited_hosts: dict[str, int] = {}
+    rate_limited_retry_after: dict[str, float] = {}
     # One SourceOutcome per in-scope source, appended in the same branch that already
     # decides what happened to it (corpus-toolkit#160) — see SourceOutcome's docstring for
     # the vocabulary. This is `source-outcomes.json`'s per-source list, in detection order.
@@ -1318,6 +1386,21 @@ def main():
             outcomes.append(SourceOutcome(gname, sid, url, "archive_unreadable", bool(old)))
             print(f"ARCHIVE UNREADABLE {sid}: {url} ({e})", file=sys.stderr)
             continue
+        except pacing.RateLimited as e:
+            # COULD NOT CHECK, and said as such (corpus-toolkit#224): the host throttled us
+            # past the retries, or had already been given up on, so nothing is known about
+            # this source. Not `failed` (which would call a throttle an outage and feed the
+            # "systemic fetch failure" wording), not changed, never gone.
+            rate_limited.append(sid)
+            rate_limited_hosts[e.host] = rate_limited_hosts.get(e.host, 0) + 1
+            if e.retry_after is not None:
+                rate_limited_retry_after[e.host] = max(
+                    rate_limited_retry_after.get(e.host, 0.0), e.retry_after)
+            stats["uncompared"] += 1
+            uncompared_counts[(gname, sid)] = uncompared_counts.get((gname, sid), 0) + 1
+            outcomes.append(SourceOutcome(gname, sid, url, RATE_LIMITED, bool(old)))
+            print(f"RATE LIMITED {sid}: {url} ({e})")
+            continue
         except Exception as e:
             failed.append(sid)
             # Counted here for the same reason as the two above: this source was NOT
@@ -1438,9 +1521,11 @@ def main():
 
     # ONE DEFINITION of "not compared", used on every line that says it: in scope and never
     # compared to a baseline. Three adjacent lines once carried three different sets.
-    not_compared = len(failed) + len(watch_failed) + len(unreadable) + len(archive_unreadable)
+    not_compared = (len(failed) + len(rate_limited) + len(watch_failed) + len(unreadable)
+                    + len(archive_unreadable))
     why = ", ".join(filter(None, [
         f"{len(failed)} fetch failed" if failed else "",
+        f"{len(rate_limited)} rate-limited" if rate_limited else "",
         f"{len(watch_failed)} watched path missing" if watch_failed else "",
         f"{len(unreadable)} body not parseable as json" if unreadable else "",
         f"{len(archive_unreadable)} archive not a single member" if archive_unreadable
@@ -1586,6 +1671,20 @@ def main():
                   f"{len(archive_unreadable)} source(s) were not compared because the "
                   f"fetched zip did not hold exactly one member: "
                   + ", ".join(archive_unreadable[:20]))
+    rate_limited_text = ""
+    if rate_limited:
+        rate_limited_text = "; ".join(
+            f"rate-limited by {h}: {n} source(s)"
+            + (f" (longest Retry-After: {rate_limited_retry_after[h]:g}s)"
+               if h in rate_limited_retry_after else "")
+            for h, n in sorted(rate_limited_hosts.items(), key=lambda kv: (-kv[1], kv[0])))
+        # NOT with the fetch failures: nothing failed and nothing is known about these
+        # sources. They were not requested again once their host said stop.
+        print(f"{rate_limited_text}. Those sources were NOT checked this run (never "
+              f"\"changed\", never gone); the host throttled us (429, or 503 with "
+              f"Retry-After) past the retries, or had already been given up on. See "
+              f"`drift_pacing:` in _meta/corpus.yml.", file=sys.stderr)
+        _annotate("Sources rate-limited, not checked", rate_limited_text)
     if failed:
         print("failed sources (a fact about our access, not about upstream): "
               + ", ".join(failed[:20]) + ("…" if len(failed) > 20 else ""))
@@ -1603,7 +1702,15 @@ def main():
                   f"0 sources were in scope{scope}; nothing was fetched or compared.")
     # THE VERDICT, in one object (ADR 0015). Each reason describes a run that did not do
     # what a green check says it did; drift is a signal, not an error, and is not here.
-    verdict = RunVerdict(strict_failed=bool(failed and args.strict), systemic=bool(systemic),
+    # Rate-limited sources count toward the red line WITH the failures: a run that could not
+    # check most of a host is not clean however politely it was refused (corpus-toolkit#224).
+    # The reason names the throttle; it is not called an outage.
+    unchecked_over = bool(rate_limited and n_total
+                          and (len(failed) + len(rate_limited)) / n_total > 0.20)
+    verdict = RunVerdict(strict_failed=bool((failed or rate_limited) and args.strict),
+                         systemic=bool(systemic),
+                         rate_limited_systemic=unchecked_over,
+                         rate_limited_text=rate_limited_text,
                          nothing_checked=nothing_checked,
                          refused_write=bool(recorded and recorded["refused"]),
                          watch_failed=len(watch_failed), unreadable=len(unreadable),
@@ -1625,12 +1732,15 @@ def main():
         "groups_in_scope": sorted(per_group),
         "red_reasons": verdict.reasons(),
         **({"limit": limit_info} if limit_info else {}),
+        **({"rate_limited_hosts": dict(sorted(rate_limited_hosts.items()))}
+           if rate_limited else {}),
         "totals": {"total": n_total, "changed": len(drifted),
                    "unchanged": sum(1 for o in outcomes if o.outcome == "unchanged"),
                    "seeded": len(seeded_keys), "accepted": len(accepted_keys),
                    "fetch_failed": len(failed), "unreadable_json": len(unreadable),
                    "watch_path_missing": len(watch_failed),
-                   "archive_unreadable": len(archive_unreadable)},
+                   "archive_unreadable": len(archive_unreadable),
+                   **({"rate_limited": len(rate_limited)} if rate_limited else {})},
     }
     drift_report.write_drift_state(config.root, state, last_run)
     drift_report.write_report(config.root, drift_report.render_drift_md(

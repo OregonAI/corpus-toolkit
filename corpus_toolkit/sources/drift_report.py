@@ -39,6 +39,7 @@ from datetime import date
 from importlib import metadata
 from pathlib import Path
 from typing import NamedTuple
+from urllib.parse import urlsplit
 
 from corpus_toolkit import config as config_mod
 
@@ -237,6 +238,7 @@ def render_drift_md(state: dict[tuple[str, str], DriftRecord], access: dict,
     recs = sorted(state.values(), key=lambda r: (r.group, r.id))
     changed = [r for r in recs if r.outcome == "changed"]
     failing = [r for r in recs if r.outcome == "fetch_failed"]
+    limited = [r for r in recs if r.outcome == "rate_limited"]
     uncompared = [r for r in recs if r.outcome in
                  ("unreadable_json", "watch_path_missing", "archive_unreadable")]
     no_baseline = [r for r in recs if r.outcome == "no_baseline" and not r.seeded_at]
@@ -279,7 +281,13 @@ def render_drift_md(state: dict[tuple[str, str], DriftRecord], access: dict,
             f"- **This run**: {t.get('total', 0)} in scope · {t.get('changed', 0)} changed · "
             f"{t.get('unchanged', 0)} unchanged · {t.get('seeded', 0)} seeded · "
             f"{t.get('accepted', 0)} baselines accepted · {t.get('fetch_failed', 0)} fetch "
-            f"failed · {not_comparable_now} not comparable",
+            f"failed · {not_comparable_now} not comparable"
+            + (f" · {t['rate_limited']} rate-limited" if t.get("rate_limited") else ""),
+            *([f"- **Rate-limited, not checked**: " + ", ".join(
+                f"{h}: {n}" for h, n in sorted(lr["rate_limited_hosts"].items()))
+               + ". The host throttled the run (HTTP 429, or 503 with `Retry-After`) past "
+                 "the retries, so these sources were not checked; nothing is known about "
+                 "them."] if lr.get("rate_limited_hosts") else []),
             "",
         ]
     lines += [
@@ -359,6 +367,24 @@ def render_drift_md(state: dict[tuple[str, str], DriftRecord], access: dict,
                   "not hold exactly one member, or a source still without a baseline.", ""]
         lines += _table(["group", "id", "why"],
                         [[r.group, f"`{r.id}`", r.outcome] for r in uncompared + no_baseline])
+    if limited:
+        # By HOST, derived from each record's url: a run that lost most of one publisher
+        # should read as one line, not 776 rows (corpus-toolkit#224).
+        by_host: dict[str, dict] = {}
+        for r in limited:
+            h = by_host.setdefault(urlsplit(r.url).hostname or "(unknown)",
+                                   {"n": 0, "groups": set()})
+            h["n"] += 1
+            h["groups"].add(r.group)
+        lines += [f"## Rate-limited ({len(limited)})", "",
+                  "The host throttled the run (HTTP 429, or 503 with `Retry-After`) past the "
+                  "retries, or had already refused it, so these sources were NOT checked on "
+                  "their last run. That is a fact about our request rate, not about the "
+                  "source: nothing is known about whether it changed, and it is not withdrawn. "
+                  "Tune `drift_pacing:` in `_meta/corpus.yml`.", ""]
+        lines += _table(["host", "sources", "groups"],
+                        [[h, c["n"], ", ".join(sorted(c["groups"]))]
+                         for h, c in sorted(by_host.items(), key=lambda kv: (-kv[1]["n"], kv[0]))])
     lines += ["## By group", ""]
     lines += _table(["group", "sources", "changed", "unchanged", "fetch failed", "no baseline", "other"],
                     [[g, c["total"], c["changed"], c["unchanged"], c["fetch_failed"],
