@@ -131,10 +131,12 @@ def _embeddings(config) -> tuple[dict, dict | None, str | None]:
               "dim": meta.get("dim")}
     if not vecs_p.is_file():
         return report, meta, f"no embeddings vectors at {vecs_p}"
-    try:
-        n_chunks = int(meta.get("n_chunks", 0) or 0)
-    except (TypeError, ValueError):
-        n_chunks = 0
+    # The chain's `meta.get('n_chunks', 0) > 0`: a missing key is 0, and anything that is
+    # not a number (a string "5", null) raised TypeError there and failed. Not int()'d here,
+    # which would pass "5".
+    n_chunks = meta.get("n_chunks", 0)
+    if not isinstance(n_chunks, (int, float)):
+        return report, meta, f"embeddings meta.json n_chunks is {n_chunks!r}, not a number"
     if n_chunks <= 0:
         return report, meta, "embeddings artifact holds no chunks (n_chunks <= 0)"
     return report, meta, None

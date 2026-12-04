@@ -217,6 +217,40 @@ def test_unreadable_embeddings_meta_fails(tmp_path):
     _fails(cfg, {}, "meta.json unreadable")
 
 
+def test_embeddings_meta_that_is_not_an_object_fails(tmp_path):
+    """Valid JSON, wrong shape: the chain's `.get` raised AttributeError and failed."""
+    cfg = _corpus(tmp_path)
+    (tmp_path / "_meta" / "embeddings" / "meta.json").write_text("[1, 2, 3]")
+    _fails(cfg, {"MIN_DOCS": "1"}, "not a JSON object")
+
+
+@pytest.mark.parametrize("n_chunks", ["5", None, [5]])
+def test_non_numeric_n_chunks_fails_as_in_the_chain(tmp_path, n_chunks):
+    """The chain compared `n_chunks > 0`, which raises TypeError on a string or null, so
+    "5" failed there and must fail here (int("5") would have passed it)."""
+    _fails(_corpus(tmp_path, n_chunks=n_chunks), {"MIN_DOCS": "1"}, "not a number")
+
+
+def test_missing_n_chunks_key_fails(tmp_path):
+    """`.get('n_chunks', 0)`: a meta.json without the key holds no chunks."""
+    cfg = _corpus(tmp_path)
+    (tmp_path / "_meta" / "embeddings" / "meta.json").write_text(
+        json.dumps({"model": MODEL, "dim": DIM}))
+    _fails(cfg, {"MIN_DOCS": "1"}, "no chunks")
+
+
+def test_embeddings_failure_with_a_reachable_encoder_reports_only_that_failure(
+        tmp_path, encoder):
+    """meta.json missing, encoder up: there is nothing to compare the encoder against, so
+    it is reported reachable with model_match None and only the embeddings failure listed."""
+    url, _ = encoder
+    body = _fails(_corpus(tmp_path, meta=False),
+                  {"MIN_DOCS": "1", "CORPUS_SEMANTIC_ENCODER_URL": url},
+                  "no embeddings meta.json")
+    assert body["encoder"] == {"reachable": True, "model_match": None}
+    assert len(body["failures"]) == 1, body["failures"]
+
+
 def test_semantic_dir_override_is_honoured(tmp_path, monkeypatch):
     """The artifact is read where the serve side reads it, so a volume mounted elsewhere
     via CORPUS_SEMANTIC_DIR is checked rather than the empty default path."""
