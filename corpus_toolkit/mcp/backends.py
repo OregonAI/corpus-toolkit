@@ -729,6 +729,16 @@ class FileBackend:
         avail = getattr(self._semantic, "available", None)
         return bool(avail()) if avail else True
 
+    def _semantic_failed(self) -> bool:
+        """Whether the semantic ranker that just returned nothing FAILED, rather than found
+        nothing. The shipped module says so directly (`last_query_failed()`), which does not
+        depend on whether a retry happens to be due. A legacy module is asked available()
+        again, the only signal it has."""
+        flag = getattr(self._semantic, "last_query_failed", None)
+        if callable(flag):
+            return bool(flag())
+        return not self._semantic_available()
+
     def _doc_meta_row(self, con, doc_id):
         """One document's hit-shaped metadata, PLUS its resolved slug at META_SLUG.
 
@@ -810,9 +820,14 @@ class FileBackend:
             rank_chunks = getattr(self._semantic, "rank_chunks", None)
             sem_chunks = {h["doc_id"]: h for h in (rank_chunks(query, pool) or [])} \
                 if callable(rank_chunks) else {}
-            sem_order = (list(sem_chunks) if sem_chunks
-                         else list(self._semantic.rank(query, pool) or []))
-            if not sem_order and not self._semantic_available():
+            if sem_chunks:
+                sem_order = list(sem_chunks)
+            elif callable(rank_chunks) and self._semantic_failed():
+                # Do not ask rank() to encode the same query again after it just failed.
+                sem_order = []
+            else:
+                sem_order = list(self._semantic.rank(query, pool) or [])
+            if not sem_order and self._semantic_failed():
                 # The encoder failed DURING this search (corpus-toolkit#226): the module
                 # said available() a moment ago, then had nothing to rank with. Serve the
                 # keyword ranking exactly as if it had been unavailable up front --

@@ -18,8 +18,11 @@ Kubernetes deployment started the corpora before the encoder.
   retried, so a stale artifact still costs one failed load, as before. The vectors are kept
   once they load, so a retry is one `/info` and one one-text `/encode`, both on
   `CORPUS_SEMANTIC_PROBE_TIMEOUT` (default 5 s). While one request retries, concurrent
-  requests serve keyword-only instead of waiting on it. An encoder that fails during a
-  search degrades that search to keyword (it used to raise) and is re-probed.
+  requests serve keyword-only instead of waiting on it. A search whose encode fails is
+  served from the keyword ranking in every mode (it used to raise); three consecutive
+  failed searches drop the encoder until it is re-probed. The search layer learns of the
+  failure from the module's optional `last_query_failed()`, not by asking `available()`
+  again.
 - **Logged**: one `WARNING` per outage on the `corpus_toolkit.semantic` logger, `INFO` on
   recovery.
 - **Reported**: `corpus_overview` gains `semantic: {available, reason, encoder_model}`

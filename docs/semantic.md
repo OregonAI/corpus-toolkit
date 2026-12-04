@@ -64,9 +64,10 @@ keyword-only until restarted, even once the encoder answered. Now:
   retrying would re-read the whole matrix each time. The vectors are kept once they load, so
   a retry is one `/info` and one one-text `/encode`, both on the short
   `CORPUS_SEMANTIC_PROBE_TIMEOUT` (default `5` s), because it runs inside a search. While one
-  request retries, concurrent ones serve keyword-only rather than wait for it. An encoder
-  that fails mid-search is dropped and re-probed after the interval; that search is served
-  from the keyword ranking.
+  request retries, concurrent ones serve keyword-only rather than wait for it. A search
+  whose encode fails is served from the keyword ranking (in every mode, `semantic`
+  included); after three consecutive failed searches the encoder is dropped and re-probed
+  after the interval, so one slow `/encode` does not turn semantic off pod-wide.
 - **Logged.** One `WARNING` on the `corpus_toolkit.semantic` logger when an outage starts
   (directory, stage, full cause); `INFO` when it ends. Retries in between log at `DEBUG`.
 - **Reported.** `corpus_overview` returns `semantic: {available, reason, encoder_model}`
@@ -106,6 +107,7 @@ Two functions, duck-typed by `corpus_toolkit.mcp.backends` at query time:
 def available() -> bool: ...
 def rank(query: str, want: int) -> list[str]: ...   # -> doc_ids
 def status() -> dict: ...   # optional: {available, reason, encoder_model}, for corpus_overview
+def last_query_failed() -> bool: ...   # optional: this thread's last rank() could not run
 ```
 
 What the backend does with them, which constrains what `rank` may do:

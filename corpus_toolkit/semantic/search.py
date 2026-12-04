@@ -12,11 +12,13 @@ shim file. Seven corpora share this module rather than seven copies drifting apa
 THE CONTRACT. `CorpusFramework` calls `make(config)` when the loaded module exposes it and
 uses the returned object; otherwise it duck-types the MODULE itself, which is what a
 corpus-supplied semantic module written before `make` existed looks like. Either way the
-query surface is the same three methods, and only the first two are required:
+query surface is these methods, and only the first two are required:
 
     available() -> bool
     rank(query, want) -> [doc_id]
     rank_chunks(query, want) -> [{doc_id, ordinal, heading, preview, score}]
+    status() -> {available, reason, encoder_model, ...}     (for corpus_overview)
+    last_query_failed() -> bool    (this thread's last rank/rank_chunks could not run)
 
 Note what `corpus_toolkit.mcp.backends` does with them: `rank` is called with a POOL size
 (max(limit*4, 40)), not the caller's limit; it must not apply doc_type/issuing_body filters,
@@ -368,11 +370,39 @@ class SemanticIndex:
             log.debug("semantic search still unavailable (%s): %s: %s -- next try in %gs",
                       self._dir, type(e).__name__, e, interval)
 
-    def _encoder_failed(self, e: BaseException) -> None:
-        """The encoder answered at load and failed mid-search: drop it, keep the vectors."""
-        with self._lock:
+    def _encoder_failed(self, idx, e: BaseException) -> None:
+        """The encoder answered at load and failed mid-search. Count it; after
+        ENCODER_FAILURES_TO_DROP in a row, drop the encoder (keep the vectors) so it is
+        re-probed after the interval. One slow /encode under load fails only its own search.
+
+        `idx` is the index the failing search used. If another thread has already replaced
+        it (dropped it, or reloaded it successfully), this failure is about a stale encoder
+        and must not drop the new one."""
+        if not self._lock.acquire(blocking=False):
+            return                   # a retry is in progress, so idx is not current anyway
+        try:
+            if self._index is not idx:
+                return
+            self._search_failures += 1
+            if self._search_failures < self.ENCODER_FAILURES_TO_DROP:
+                log.info("semantic search: query encoder failed a search (%s), %d of %d "
+                         "before it is dropped: %s: %s", self._dir, self._search_failures,
+                         self.ENCODER_FAILURES_TO_DROP, type(e).__name__, e)
+                return
             self._index = None
             self._fail("query encoder failed during a search", e, transient=True)
+        finally:
+            self._lock.release()
+
+    def last_query_failed(self) -> bool:
+        """Whether this thread's most recent rank()/rank_chunks() produced no ranking
+        because semantic search could not run (unavailable, or the encoder failed).
+
+        The search layer reads this to fall back to the keyword ranking. Asking
+        `available()` again instead would re-probe whenever a retry is due -- immediately,
+        with CORPUS_SEMANTIC_RETRY_SECONDS=0 -- and a flapping encoder that answered that
+        probe would leave mode="semantic" returning [] for words that are in the corpus."""
+        return getattr(self._tls, "failed", False)
 
     def available(self) -> bool:
         return self._loaded() is not None
@@ -405,6 +435,7 @@ class SemanticIndex:
         preview, score}] in similarity order. rank() keeps its bare-ids contract; this is
         the richer sibling the MCP search layer attaches to hits so an agent landing on a
         900 KB statute learns WHERE in it the match lives."""
+        self._tls.failed = True
         idx = self._loaded()
         if not idx:
             return []
@@ -412,8 +443,10 @@ class SemanticIndex:
         try:
             scores = self._scores(np, vecs, embedder, query)
         except Exception as e:
-            self._encoder_failed(e)
+            self._encoder_failed(idx, e)
             return []
+        self._tls.failed = False
+        self._search_failures = 0
         best: dict[str, dict] = {}
         for i in np.argsort(-scores):
             d = doc_ids[i]
@@ -433,6 +466,7 @@ class SemanticIndex:
         best chunk, so iterating argsort and keeping first-seen gives best-chunk-per-
         document.
         """
+        self._tls.failed = True
         idx = self._loaded()
         if not idx:
             return []
@@ -440,8 +474,10 @@ class SemanticIndex:
         try:
             scores = self._scores(np, vecs, embedder, query)
         except Exception as e:
-            self._encoder_failed(e)
+            self._encoder_failed(idx, e)
             return []
+        self._tls.failed = False
+        self._search_failures = 0
         best: dict[str, float] = {}
         for i in np.argsort(-scores):
             d = doc_ids[i]
@@ -494,6 +530,10 @@ def rank_chunks(query: str, want: int) -> list[dict]:
 
 def status() -> dict:
     return _default().status()
+
+
+def last_query_failed() -> bool:
+    return _default().last_query_failed()
 
 
 # --------------------------------------------------------------------------- selftest

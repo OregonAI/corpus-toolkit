@@ -45,8 +45,11 @@ class _Encoder:
         self.port = port
         self.server = None
         self.thread = None
+        self.fail_queries = False    # True: /info and the dimension probe work, queries 500
 
     def start(self):
+        enc = self
+
         class H(BaseHTTPRequestHandler):
             def _send(self, obj):
                 body = json.dumps(obj).encode()
@@ -62,6 +65,11 @@ class _Encoder:
             def do_POST(self):  # noqa: N802
                 n = int(self.headers.get("Content-Length") or 0)
                 texts = json.loads(self.rfile.read(n))["texts"]
+                if enc.fail_queries and texts != ["dimension probe"]:
+                    self.send_response(500)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 self._send({"vectors": [[1.0] + [0.0] * (DIM - 1) for _ in texts]})
 
             def log_message(self, *a):
@@ -276,8 +284,11 @@ def test_an_encoder_that_dies_mid_run_degrades_and_comes_back(
 
     encoder.stop()
     assert ix.rank_chunks("anything", 2) == [], "a dead encoder must degrade, not raise"
+    assert ix.last_query_failed() is True
     assert ix.rank("anything", 2) == []
-    assert ix.available() is False
+    assert ix.available() is True, "two failed searches must not drop the encoder yet"
+    assert ix.rank("anything", 2) == []
+    assert ix.available() is False, "the third consecutive failure drops it"
     assert ix.status()["reason"].startswith("query encoder failed during a search")
     assert len(_warnings(caplog)) == 1
 
@@ -560,3 +571,36 @@ def test_semantic_mode_falls_back_to_keyword_when_the_encoder_fails_mid_search(c
     be = FileBackend(load_config(str(corpus / "_meta" / "corpus.yml")), _DiesOnRank())
     hits = be.search("permit", mode="semantic")
     assert [h["id"] for h in hits] == ["ors-1.010"]
+
+
+def test_semantic_mode_falls_back_with_the_real_index_and_no_retry_delay(corpus, encoder,
+                                                                        monkeypatch):
+    """The fallback must not depend on a retry being 'not due yet'. With
+    CORPUS_SEMANTIC_RETRY_SECONDS=0 and an encoder that answers its probes but fails
+    queries (flapping), asking available() again would re-probe, succeed, and leave
+    mode="semantic" answering []. The index's own failure flag does not care."""
+    monkeypatch.setenv("CORPUS_SEMANTIC_RETRY_SECONDS", "0")
+    encoder.start()
+    be = FileBackend(load_config(str(corpus / "_meta" / "corpus.yml")),
+                     search_mod.SemanticIndex(corpus.parent / "embeddings"))
+    assert be.search("permit", mode="semantic")[0]["id"] == "ors-2.020"   # semantic works
+
+    encoder.fail_queries = True
+    for _ in range(4):        # past ENCODER_FAILURES_TO_DROP, so drop + re-probe happen too
+        hits = be.search("permit", mode="semantic")
+        assert [h["id"] for h in hits] == ["ors-1.010"], "mode=semantic answered [] or junk"
+
+
+def test_a_failure_on_a_stale_encoder_does_not_drop_a_fresh_one(artifact, encoder, monkeypatch):
+    monkeypatch.setenv("CORPUS_SEMANTIC_RETRY_SECONDS", "0")
+    encoder.start()
+    ix = _index(artifact, _Clock())
+    assert ix.available()
+    stale = ix._index
+    ix._index = None                         # another thread dropped it ...
+    assert ix.available()                    # ... and a retry reloaded it
+    fresh = ix._index
+    assert fresh is not stale
+    for _ in range(ix.ENCODER_FAILURES_TO_DROP):
+        ix._encoder_failed(stale, TimeoutError("late report from an old search"))
+    assert ix._index is fresh
