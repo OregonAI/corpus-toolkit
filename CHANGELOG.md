@@ -4,6 +4,8 @@ Release notes for `corpus-toolkit`, the shared platform every OregonAI corpus pi
 
 ## Unreleased
 
+## v1.39.0 — 2026-12-04
+
 ### Added — the drift detector paces itself per host and treats a 429 as "could not check" (corpus-toolkit#224, ADR-0021)
 
 oregon-counties' 2026-12-02 run had 776 Multnomah sources refused with 429 after the first 20 and
