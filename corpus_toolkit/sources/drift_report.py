@@ -53,8 +53,11 @@ class DriftRecord(NamedTuple):
 
     `outcome` uses the vocabulary of `source-outcomes.json` (`changed`, `unchanged`,
     `no_baseline`, `fetch_failed`, `unreadable_json`, `watch_path_missing`,
-    `archive_unreadable`) — the same seven strings, so a reader who learned one file has
-    learned both.
+    `archive_unreadable`, and `rate_limited`, which only a run whose host throttled it
+    writes) — the same strings, so a reader who learned one file has learned both. The one
+    exception: a `changed` record whose source a later run could not check because of a
+    throttle stays `changed` (see `held_rate_limited_at`), so the outcome here can say
+    `changed` for a source `source-outcomes.json` says `rate_limited`.
 
     `first_changed_at` is set the first run a source is observed `changed` against a given
     baseline and CARRIED while it stays changed against that same baseline; it is cleared
@@ -76,12 +79,20 @@ class DriftRecord(NamedTuple):
     new: str                  # observed hash ("" when the fetch did not complete)
     seeded_at: str | None
     accepted_at: str | None
-    # ISO date of the last run that FETCHED this source (compared it, or failed to). Equal
-    # to `observed_at` for every record a run replaces; a source a `--limit` run did not
-    # reach is HELD, so this is the date it has waited since, and what `--limit` ranks on
-    # (corpus-toolkit#204). None = a state file written before this field existed, which
-    # ranks on `observed_at` (the same date by construction).
+    # ISO date of the last run that ATTEMPTED this source (compared it, failed to, or was
+    # refused by its host). A skipped-without-request `rate_limited` source counts as attempted
+    # too: the run reached it and its host had already said stop. Equal to `observed_at` for
+    # every record a run replaces; a source a `--limit` run did not reach is HELD, so this is
+    # the date it has waited since, and what `--limit` ranks on (corpus-toolkit#204). None = a
+    # state file written before this field existed, which ranks on `observed_at` (the same date
+    # by construction).
     last_checked_at: str | None = None
+    # corpus-toolkit#224. Set (to that run's date) on a `changed` record whose source the run
+    # could not re-check because its host throttled it: everything known (hashes,
+    # `first_changed_at`, `observed_at`) is HELD from the earlier run, and DRIFT.md marks it
+    # "not re-checked". Written to `drift-state.json` ONLY when set, so every other state file
+    # is byte-identical to what v1.38.0 wrote. Cleared when a later run checks the source.
+    held_rate_limited_at: str | None = None
 
 
 def _key(rec) -> tuple[str, str]:
@@ -106,7 +117,7 @@ def load_drift_state(root: Path) -> dict[tuple[str, str], DriftRecord]:
                               bool(r.get("had_baseline")), r["observed_at"],
                               r.get("first_changed_at"), r.get("old", ""), r.get("new", ""),
                               r.get("seeded_at"), r.get("accepted_at"),
-                              r.get("last_checked_at"))
+                              r.get("last_checked_at"), r.get("held_rate_limited_at"))
             out[_key(rec)] = rec
         return out
     except (OSError, ValueError, KeyError, TypeError) as e:
@@ -146,6 +157,12 @@ def update_drift_state(prior: dict[tuple[str, str], DriftRecord], outcomes, chan
         k = (o.group, o.id)
         old, new = hashes.get(k, ("", ""))
         prev = prior.get(k)
+        if o.outcome == "rate_limited" and prev is not None and prev.outcome == "changed":
+            # The host throttled us, so this run learned nothing: hold what an earlier run
+            # DID learn (that the source differs from its baseline, since when, and the
+            # hashes) instead of overwriting it with an empty record (corpus-toolkit#224).
+            state[k] = prev._replace(held_rate_limited_at=today_s)
+            continue
         first_changed = None
         if o.outcome == "changed":
             first_changed = (prev.first_changed_at
@@ -163,6 +180,13 @@ def update_drift_state(prior: dict[tuple[str, str], DriftRecord], outcomes, chan
     return state
 
 
+def _record_json(rec: DriftRecord) -> dict:
+    out = rec._asdict()
+    if out["held_rate_limited_at"] is None:
+        del out["held_rate_limited_at"]   # keeps every pre-#224 state file byte-identical
+    return out
+
+
 def write_drift_state(root: Path, state: dict[tuple[str, str], DriftRecord],
                       last_run: dict) -> Path:
     path = root / STATE_FILE
@@ -170,7 +194,7 @@ def write_drift_state(root: Path, state: dict[tuple[str, str], DriftRecord],
         "schema_version": SCHEMA_VERSION,
         "generated_by": f"corpus-detect-changes {_toolkit_version()}",
         "last_run": last_run,
-        "sources": [r._asdict() for _, r in sorted(state.items())],
+        "sources": [_record_json(r) for _, r in sorted(state.items())],
     }
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return path
@@ -300,7 +324,10 @@ def render_drift_md(state: dict[tuple[str, str], DriftRecord], access: dict,
         "",
     ]
     lines += _table(["group", "id", "since", "was", "now", "url"],
-                    [[r.group, f"`{r.id}`", r.first_changed_at or r.observed_at,
+                    [[r.group, f"`{r.id}`",
+                      (r.first_changed_at or r.observed_at)
+                      + (f" (not re-checked {r.held_rate_limited_at}: host rate-limited the "
+                         f"run)" if r.held_rate_limited_at else ""),
                       f"`{r.old[:12]}…`", f"`{r.new[:12]}…`", r.url] for r in changed])
 
     # ADR 0010: every compared source in the group changed. Computed over the state's

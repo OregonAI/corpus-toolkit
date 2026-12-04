@@ -513,22 +513,6 @@ Regexes over the **raw bytes**, applied on the HTML/XML path only, compiled at c
 an invalid or empty one fails the load by name rather than becoming a silent no-op. Declaring
 none changes nothing: hashes are byte-identical to v1.25.0.
 
-**Optional: pace the drift detector** (corpus-toolkit#224, ADR-0021). The defaults suit most
-corpora; declare only what you change.
-
-```yaml
-drift_pacing:
-  min_interval: 1.0        # seconds between request starts to one host (default 1.0; 0 = off)
-  hosts:                   # per-host override, bare hostnames, same unit
-    multco.us: 3.0
-  max_retries: 3           # retries per source after a 429 / 503 with Retry-After (0-20)
-  host_budget: 300         # seconds of waiting per host per run before it is skipped
-```
-
-A source still throttled after the retries is outcome `rate_limited` ("could not check"), reported
-as `rate-limited by <host>: N source(s)`, counted toward the 20% red line, and never `changed` or
-gone. Unknown keys fail the config load.
-
 **Keep them narrow, and read the breadth line in the run output.** Every run reports how much
 each pattern removed, in bytes and as a share of what it fetched, and warns above 10%. A
 pattern wide enough to swallow the body — `<main>.*</main>` — deletes content before hashing,
@@ -1392,3 +1376,43 @@ change.
 
 `docx_blocks(raw)` is new: use it to cut a document on headings. The default text does not
 mark headings.
+
+### Unreleased — the drift detector paces itself per host and reports a throttle as "could not check" (corpus-toolkit#224, ADR-0021)
+
+Nothing needs changing. A corpus that declares nothing gets the defaults, **and every drift run
+is slower for it**: at least `min_interval` (1 s) between request starts to one host, wherever
+consecutive sources share a host and the response came back faster than that. Added waiting is
+bounded, per host, by `(sources on the host - 1) x interval + host_budget`; the run prints the
+bound for the sources it has in scope on a new first line of stdout,
+`PACING: ... Worst case added waiting for this run: Ns`. Measured from the September checkouts:
+oregon-counties (3,447 sources, 32 hosts) at most 13,015 s (217 min); executive-regulatory-
+frameworks (8,105 sources, 7 hosts, 6,614 on `secure.sos.state.or.us`) at most 10,198 s (170 min).
+Those are ceilings, not predictions, and exclude the time the publishers take to answer.
+
+```yaml
+drift_pacing:             # every key optional; unknown keys, non-numbers and bad hosts fail the load
+  min_interval: 1.0       # seconds between request starts to one host (0 = off)
+  hosts:                  # per-host override, bare hostnames; a domain also covers its subdomains
+    multco.us: 3.0        # paces multco.us AND www.multco.us; the most specific entry wins
+  max_retries: 3          # retries per source after a 429 / 503 with Retry-After (0-20)
+  host_budget: 300        # seconds of waiting per host per run, then the host is skipped
+```
+
+* **Outcome vocabulary gains an eighth value, `rate_limited`**, in `source-outcomes.json`
+  (`totals`, per group), `drift-state.json` (`sources[].outcome`, `last_run.totals`,
+  `last_run.rate_limited_hosts`) and `DRIFT.md`. It appears **only on a run that had one**, so a
+  run with no 429 writes the same bytes as before, and a v1.38.0 state file loads unchanged. A
+  consumer that switches on `outcome` must expect the new string.
+* A `changed` record whose source is throttled on a later run **keeps its hashes and
+  `first_changed_at`**, stays in DRIFT.md's changed list marked "not re-checked", and carries a new
+  `held_rate_limited_at` key in `drift-state.json` (written only when set). `fetch_failed` still
+  overwrites a prior `changed` record, as in v1.38.0.
+* A throttled source is **not** a failure: it never feeds the access-failure streak (held, neither
+  advanced nor cleared), is never seeded or baselined, and is named as `rate-limited by <host>: N
+  source(s)`. Failures and throttles together count toward the 20% red line; `--strict` also fails
+  on a throttle, with its own reason.
+* `changes.fetch` (importable) is now paced with the defaults and can raise
+  `corpus_toolkit.sources.pacing.RateLimited`, which is a plain `Exception`, **not** an
+  `httpx.HTTPError`. A caller that catches `httpx.HTTPError` around `fetch` will not catch it.
+* A redirect is followed inside the HTTP client, so pacing and blame use the host of the URL the
+  manifest names, not the redirect target's.

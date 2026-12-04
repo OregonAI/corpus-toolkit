@@ -16,18 +16,27 @@ nothing about HTTP clients, hashing or manifests. `Fetcher`'s own constants and 
 
 THE RULES.
   * A minimum interval between request STARTS to one host (so a slow response counts towards
-    the gap). Hosts do not share an interval: each keeps its own last-request time.
+    the gap). Hosts do not share an interval: each keeps its own last-request time. A host is
+    its NORMALISED name (lower case, no trailing dot, IDNA), taken from the URL REQUESTED: a
+    redirect is followed inside the HTTP client, so a 429 from a redirect target is blamed on,
+    and paces, the host we asked. A `hosts:` override for a domain covers its subdomains; the
+    most specific entry wins.
   * 429, and 503 that carries `Retry-After`, are "slow down", not "gone". `Retry-After` is
     honoured in seconds or HTTP-date form; with none (or an unreadable one) the wait backs off
-    exponentially. A `Retry-After` longer than `RETRY_AFTER_CAP` is not waited out and not
-    truncated (retrying early is exactly what the host asked us not to do): the host is given
-    up on for the run.
-  * Retries are bounded (`max_retries` per source) and so is the total time spent waiting on
-    one host (`host_budget`). A host that spends its budget, asks for more than the cap, or
-    leaves `GIVE_UP_AFTER` sources in a row out of retries is EXHAUSTED: its remaining sources
-    raise `RateLimited(skipped=True)` WITHOUT a request.
-  * Every 429 doubles that host's interval for the rest of the run (to a cap), so the next
-    sources are not each sent into the same wall.
+    exponentially. A retry is NEVER sooner than the first backoff step or the host's current
+    interval, so `Retry-After: 0` or a date in the past is not a burst. A `Retry-After` longer
+    than `RETRY_AFTER_CAP` is not waited out and not truncated (retrying early is exactly what
+    the host asked us not to do): the host is given up on for the run.
+  * A throttled source raises its host's interval once (doubling, to a cap); each source that
+    then answers cleanly halves it back toward the configured interval.
+  * THE BOUND. Everything a run waits on one host beyond its configured interval (every retry
+    wait, and every second of pacing above the configured interval) is charged to one
+    `host_budget`. A wait that would pass the budget is not made: the host is EXHAUSTED and its
+    remaining sources raise `RateLimited(skipped=True)` WITHOUT a request. So the waiting a run
+    adds is at most, per host, `(requests - 1) x interval + host_budget` (response times not
+    included): `worst_case_seconds` computes it and the run prints it.
+  * Retries are bounded (`max_retries` per source). A host that asks for more than the cap, or
+    leaves `GIVE_UP_AFTER` sources in a row out of retries, is also EXHAUSTED.
   * Anything else (404, 500, a bare 503) passes through to the caller untouched.
 """
 from __future__ import annotations
@@ -53,6 +62,15 @@ MAX_CONFIGURED_INTERVAL = 3600.0
 _KEYS = ("min_interval", "hosts", "max_retries", "host_budget")
 
 
+def normalise_host(host: str) -> str:
+    """Lower case, no trailing dot, IDNA (A-label) form: the one spelling a host is keyed by."""
+    h = host.strip().lower().rstrip(".")
+    try:
+        return h.encode("idna").decode("ascii")
+    except UnicodeError:
+        return h
+
+
 @dataclasses.dataclass(frozen=True)
 class Pacing:
     min_interval: float = DEFAULT_MIN_INTERVAL
@@ -60,8 +78,18 @@ class Pacing:
     max_retries: int = DEFAULT_MAX_RETRIES
     host_budget: float = DEFAULT_HOST_BUDGET
 
+    def __post_init__(self):
+        object.__setattr__(self, "hosts", {normalise_host(h): v for h, v in self.hosts.items()})
+
     def interval_for(self, host: str) -> float:
-        return self.hosts.get(host.lower(), self.min_interval)
+        """The configured interval for `host`: the most specific `hosts:` entry that names it
+        or a parent domain (`multco.us` covers `www.multco.us`), else `min_interval`."""
+        labels = normalise_host(host).split(".")
+        for i in range(len(labels)):
+            hit = self.hosts.get(".".join(labels[i:]))
+            if hit is not None:
+                return hit
+        return self.min_interval
 
 
 def _seconds(value, where: str, *, cap: float = MAX_CONFIGURED_INTERVAL) -> float:
@@ -103,13 +131,13 @@ def validated_pacing(raw) -> Pacing:
                          f"{type(hosts_raw).__name__}")
     hosts: dict[str, float] = {}
     for name, value in hosts_raw.items():
-        key = str(name).strip().lower()
+        key = normalise_host(str(name))
         if not isinstance(name, str) or not key or any(c in key for c in "/:@ ?#"):
             raise ValueError(f"drift_pacing.hosts: {name!r} must be a bare hostname "
                              f"(no scheme, port or path)")
         if key in hosts:
             raise ValueError(f"drift_pacing.hosts: {key} is listed twice (host names are "
-                             f"case-insensitive)")
+                             f"compared lower-case, without a trailing dot, in IDNA form)")
         hosts[key] = _seconds(value, f"drift_pacing.hosts[{name}]")
     return Pacing(min_interval=interval, hosts=hosts, max_retries=retries, host_budget=budget)
 
@@ -159,13 +187,14 @@ class RateLimited(Exception):
 
 
 class _Host:
-    __slots__ = ("last", "interval", "spent", "strikes", "exhausted", "last_status",
+    __slots__ = ("last", "interval", "base", "spent", "strikes", "exhausted", "last_status",
                  "last_retry_after", "max_retry_after")
 
-    def __init__(self, interval):
+    def __init__(self, base):
         self.last = None
-        self.interval = interval
-        self.spent = 0.0
+        self.base = base          # the configured interval; the interval decays back to it
+        self.interval = base
+        self.spent = 0.0          # waiting charged to host_budget
         self.strikes = 0
         self.exhausted = False
         self.last_status = None
@@ -174,7 +203,26 @@ class _Host:
 
 
 def host_of(url: str) -> str:
-    return (urllib.parse.urlsplit(url).hostname or "").lower()
+    try:
+        return normalise_host(urllib.parse.urlsplit(url).hostname or "")
+    except ValueError:
+        return ""
+
+
+def worst_case_seconds(config: Pacing, host_counts: dict[str, int]) -> float:
+    """The most waiting a run can ADD, from the config and the sources per host.
+
+    Per host: `(requests - 1)` gaps of its configured interval, plus `host_budget` for all the
+    retry waiting and slowdown it can cause. Response times are not included (they are the
+    publisher's, not ours). Hosts are summed because the detector is sequential. Keys are
+    normalised, so `A.example` and `a.example.` are one host.
+    """
+    merged: dict[str, int] = {}
+    for host, n in host_counts.items():
+        key = normalise_host(host)
+        merged[key] = merged.get(key, 0) + n
+    return float(sum(max(n - 1, 0) * config.interval_for(h) + config.host_budget
+                     for h, n in merged.items()))
 
 
 class HostPacer:
@@ -192,26 +240,44 @@ class HostPacer:
         self._hosts: dict[str, _Host] = {}
 
     def _host(self, host: str) -> _Host:
+        host = normalise_host(host)
         st = self._hosts.get(host)
         if st is None:
             st = self._hosts[host] = _Host(self.config.interval_for(host))
         return st
 
     def interval(self, host: str) -> float:
-        return self._host(host.lower()).interval
+        return self._host(host).interval
 
     def exhausted(self, host: str) -> bool:
-        return self._host(host.lower()).exhausted
+        return self._host(host).exhausted
+
+    def spent(self, host: str) -> float:
+        return self._host(host).spent
 
     def retry_after_seen(self, host: str) -> float | None:
-        return self._host(host.lower()).max_retry_after
+        return self._host(host).max_retry_after
 
-    def _pace(self, st: _Host) -> None:
+    def _exhaust(self, host: str, st: _Host, why: str) -> None:
+        st.exhausted = True
+        self._log(f"    {host}: {why}; giving the host up for this run")
+
+    def _pace(self, host: str, st: _Host) -> bool:
+        """Sleep out the interval; False (and the host exhausted) when the part of the sleep
+        above the configured interval would pass the host's waiting budget."""
         if st.last is not None:
-            wait = st.interval - (self._clock() - st.last)
+            elapsed = self._clock() - st.last
+            wait = st.interval - elapsed
             if wait > 0:
+                extra = wait - max(0.0, st.base - elapsed)
+                if extra > 0 and st.spent + extra > self.config.host_budget:
+                    self._exhaust(host, st, f"waiting budget of "
+                                            f"{self.config.host_budget:g}s spent")
+                    return False
                 self._sleep(wait)
+                st.spent += max(extra, 0.0)
         st.last = self._clock()
+        return True
 
     def get(self, url: str, send: Callable[[str], object]):
         """`send(url)` through this host's pacing; returns its response, or raises
@@ -221,13 +287,17 @@ class HostPacer:
         if st.exhausted:
             raise RateLimited(host, st.last_status, st.last_retry_after, skipped=True)
         attempt = 0
+        throttled = False
         while True:
-            self._pace(st)
+            if not self._pace(host, st):
+                raise RateLimited(host, st.last_status, st.last_retry_after, skipped=True)
             resp = send(url)
             code = resp.status_code
             raw = resp.headers.get("Retry-After")
             if not (code == 429 or (code == 503 and raw is not None)):
                 st.strikes = 0
+                if not throttled:   # a clean source, not one that needed a retry
+                    st.interval = max(st.base, st.interval / 2)
                 return resp
             ra = parse_retry_after(raw, self._wall())
             st.last_status, st.last_retry_after = code, ra
@@ -237,24 +307,26 @@ class HostPacer:
                       + (f"Retry-After: {raw.strip()}" if raw is not None and ra is not None
                          else f"Retry-After unreadable ({raw!r})" if raw is not None
                          else "no Retry-After"))
-            st.interval = min(max(st.interval * 2, st.interval, 1.0), ADAPTIVE_INTERVAL_CAP)
+            if not throttled:   # once per source, however many retries it takes
+                throttled = True
+                st.interval = max(st.base, min(max(st.interval * 2, 1.0),
+                                               ADAPTIVE_INTERVAL_CAP))
             if ra is not None and ra > RETRY_AFTER_CAP:
-                st.exhausted = True
-                self._log(f"    {host}: Retry-After {ra:g}s is over the {RETRY_AFTER_CAP:g}s "
-                          f"cap; giving the host up for this run")
+                self._exhaust(host, st, f"Retry-After {ra:g}s is over the "
+                                        f"{RETRY_AFTER_CAP:g}s cap")
                 raise RateLimited(host, code, ra)
             if attempt >= self.config.max_retries:
                 st.strikes += 1
                 if st.strikes >= GIVE_UP_AFTER:
-                    st.exhausted = True
-                    self._log(f"    {host}: {st.strikes} sources in a row out of retries; "
-                              f"giving the host up for this run")
+                    self._exhaust(host, st, f"{st.strikes} sources in a row out of retries")
                 raise RateLimited(host, code, ra)
-            wait = ra if ra is not None else min(BACKOFF_BASE * 2 ** attempt, BACKOFF_CAP)
+            # Never sooner than the first backoff step or the host's own (just raised)
+            # interval: `Retry-After: 0`, or a date already past, is not a licence to burst.
+            step = ra if ra is not None else min(BACKOFF_BASE * 2 ** attempt, BACKOFF_CAP)
+            wait = max(step, BACKOFF_BASE, st.interval)
             if st.spent + wait > self.config.host_budget:
-                st.exhausted = True
-                self._log(f"    {host}: waiting budget of {self.config.host_budget:g}s spent; "
-                          f"giving the host up for this run")
+                self._exhaust(host, st, f"waiting budget of "
+                                        f"{self.config.host_budget:g}s spent")
                 raise RateLimited(host, code, ra)
             self._sleep(wait)
             st.spent += wait

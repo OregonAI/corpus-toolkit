@@ -113,9 +113,12 @@ is not narrowed by it; `--record-baseline` applies to the sources checked only.
 
 PACING AND RATE LIMITS (corpus-toolkit#224, ADR-0021). Requests are paced per host and a 429 (or
 503 with `Retry-After`) is waited out and retried, from `drift_pacing:` in `_meta/corpus.yml`
-(`corpus_toolkit.sources.pacing`). A source the host still refuses is outcome `rate_limited`:
-could not check, never changed or gone, reported as `rate-limited by <host>: N source(s)`, counted
-toward the >20% red line with the failures, its access-failure streak held.
+(`corpus_toolkit.sources.pacing`). All waiting beyond a host's interval is charged to its
+`host_budget`; the first stdout line, `PACING:`, prints the worst case that adds to this run. A
+source the host still refuses is outcome `rate_limited`: could not check, never changed or gone,
+reported as `rate-limited by <host>: N source(s)`, counted toward the >20% red line with the
+failures, its access-failure streak held. A source last recorded `changed` keeps that record
+(marked "not re-checked") rather than losing it to the throttle.
 
 Exit codes: 0 on a run that could do its job — drift is a signal, not an error. 1 when a
 fetch fails under `--strict`; when failures are systemic (>20% of fetches); when the scope
@@ -861,6 +864,12 @@ class SourceOutcome(NamedTuple):
 
 OUTCOMES = ("changed", "unchanged", "no_baseline", "fetch_failed",
             "unreadable_json", "watch_path_missing", "archive_unreadable")
+"""The outcome vocabulary, declared once (corpus-toolkit#160).
+
+A tuple rather than six string literals scattered across the builder, the docstrings and the
+glossary: `totals` is initialised FROM it, and an outcome outside it raises instead of
+inventing a key that a consumer would then read as a real count of zero for the real one.
+"""
 RATE_LIMITED = "rate_limited"
 """An eighth outcome (corpus-toolkit#224), kept OUT of `OUTCOMES` on purpose: the source's host
 throttled us (429, or 503 with `Retry-After`) past the retries, or had already been given up on
@@ -868,12 +877,6 @@ this run, so the source was NOT checked. Not `fetch_failed` (nothing is known ab
 or the host's health), never `changed`, never gone. It appears in `source-outcomes.json`'s
 `totals` and per-group tallies ONLY on a run that had one, so a run with no 429 writes the same
 bytes as before; absent means zero."""
-"""The outcome vocabulary, declared once (corpus-toolkit#160).
-
-A tuple rather than six string literals scattered across the builder, the docstrings and the
-glossary: `totals` is initialised FROM it, and an outcome outside it raises instead of
-inventing a key that a consumer would then read as a real count of zero for the real one.
-"""
 
 
 def _source_outcomes_report(outcomes: list[SourceOutcome], n_total: int,
@@ -1061,17 +1064,23 @@ class RunVerdict(NamedTuple):
     # of calling a throttle an outage. `rate_limited_text` is that sentence.
     rate_limited_systemic: bool = False
     rate_limited_text: str = ""
+    # `--strict` and a source the host throttled: red, and said as that (nothing FAILED).
+    strict_rate_limited: bool = False
 
     @property
     def red(self) -> bool:
         return bool(self.strict_failed or self.systemic or self.nothing_checked
                     or self.refused_write or self.watch_failed or self.unreadable
-                    or self.archive_unreadable or self.rate_limited_systemic)
+                    or self.archive_unreadable or self.rate_limited_systemic
+                    or self.strict_rate_limited)
 
     def reasons(self) -> list[str]:
         out = []
         if self.strict_failed:
             out.append("a fetch failed under --strict")
+        if self.strict_rate_limited:
+            out.append("a source was rate-limited under --strict (the host throttled us; "
+                       "nothing was checked there, and no fetch failed)")
         if self.systemic:
             out.append("systemic fetch failure (>20% of fetches failed: an outage or a block)")
         if self.rate_limited_systemic:
@@ -1211,13 +1220,6 @@ def main():
         return _report_robots(config, args.group)
 
     configure_pacing(config.drift_pacing)
-    pc = config.drift_pacing
-    print(f"PACING: at least {pc.min_interval:g}s between requests to one host"
-          + (f" (overrides: {', '.join(f'{h} {v:g}s' for h, v in sorted(pc.hosts.items()))})"
-             if pc.hosts else "")
-          + f"; a 429 (or 503 with Retry-After) is retried up to {pc.max_retries}x, at most "
-            f"{pc.host_budget:g}s of waiting per host; a host that keeps refusing is skipped "
-            f"for the rest of the run (set `drift_pacing:` in _meta/corpus.yml to change).")
 
     patterns = config.volatile_patterns
     pattern_hits = [0] * len(patterns)
@@ -1297,6 +1299,26 @@ def main():
                     f"the body will not parse, and the run would report that as an "
                     f"unreadable response rather than as this declaration. Drop the "
                     f"`watch` list, or add `format: json` if that is what upstream serves.")
+    # ONE LINE, before the first request: what pacing this run uses, and the most waiting it can
+    # add (corpus-toolkit#224, ADR-0021), computed from the config and the hosts of the sources
+    # actually in scope. Every second of waiting above a host's configured interval is charged
+    # to its `host_budget`, so this is a real bound, not an estimate.
+    pc = config.drift_pacing
+    host_counts: dict[str, int] = {}
+    for s in manifest_sources:
+        h = pacing.host_of(str(s.get("url") or ""))
+        host_counts[h] = host_counts.get(h, 0) + 1
+    worst = pacing.worst_case_seconds(pc, host_counts)
+    print(f"PACING: at least {pc.min_interval:g}s between requests to one host"
+          + (f" (overrides, subdomains included: "
+             f"{', '.join(f'{h} {v:g}s' for h, v in sorted(pc.hosts.items()))})"
+             if pc.hosts else "")
+          + f"; a 429 (or 503 with Retry-After) is retried up to {pc.max_retries}x. All waiting "
+            f"beyond the interval (retries, backoff, slowdown) is capped at {pc.host_budget:g}s "
+            f"per host, then that host's remaining sources are skipped as rate-limited. "
+            f"Worst case added waiting for this run: {worst:g}s (about {worst / 60:.0f} min) "
+            f"over {len(host_counts)} host(s), response times not included "
+            f"(set `drift_pacing:` in _meta/corpus.yml to change).")
     for s in manifest_sources:
         n_total += 1
         # `or ""`, not a plain get: `sha256:` with no value parses to None, and the
@@ -1705,9 +1727,13 @@ def main():
     # Rate-limited sources count toward the red line WITH the failures: a run that could not
     # check most of a host is not clean however politely it was refused (corpus-toolkit#224).
     # The reason names the throttle; it is not called an outage.
+    # Not when the failures ALONE are already over the line: that run is red as a systemic
+    # failure, and a second reason claiming the 20% would pin it on the throttle.
     unchecked_over = bool(rate_limited and n_total
+                          and len(failed) / n_total <= 0.20
                           and (len(failed) + len(rate_limited)) / n_total > 0.20)
-    verdict = RunVerdict(strict_failed=bool((failed or rate_limited) and args.strict),
+    verdict = RunVerdict(strict_failed=bool(failed and args.strict),
+                         strict_rate_limited=bool(rate_limited and args.strict),
                          systemic=bool(systemic),
                          rate_limited_systemic=unchecked_over,
                          rate_limited_text=rate_limited_text,
