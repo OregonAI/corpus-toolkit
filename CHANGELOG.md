@@ -44,6 +44,31 @@ went red as a "systemic fetch failure". The detector had no interval, no 429 han
   outside `main` is paced with the defaults and can raise `pacing.RateLimited` (a plain `Exception`,
   not an `httpx.HTTPError`).
 
+### Added — `CORPUS_EMBEDDINGS_DIR`, so the embeddings mount hides no tracked file (corpus-toolkit#227)
+
+Deployments mounted the embeddings artifact over `<repo>/_meta/embeddings`, which hides the files a
+corpus tracks there (`projection.2d.json`). The FTS cache key includes `git status --porcelain`, so
+the serving container never matched the image it was built from, and threw away the baked
+`fts.db` to rebuild it on every start (about 13 minutes on executive-regulatory-frameworks, not
+Ready throughout). `CORPUS_EMBEDDINGS_DIR` lets the artifact live outside the repo tree.
+
+- **Reader**: `semantic.search.artifact_dir()` checks `CORPUS_EMBEDDINGS_DIR`, then
+  `CORPUS_SEMANTIC_DIR` (unchanged, including taking a relative value as given), then
+  `<root>/_meta/embeddings`. Both set and resolving to different directories: the new one wins
+  and stderr names both resolved paths, once. A relative `CORPUS_EMBEDDINGS_DIR` resolves
+  against the corpus root (the cwd from the config-less shims). New helper
+  `semantic.search.env_embeddings_dir(root)`.
+- **Builder**: unchanged. `corpus-build-semantic-index` and `--check` use `--out`, else
+  `_meta/embeddings`, and read neither variable, so a build job that inherits the serving env
+  does not write to the serving mount. A note on stderr says so when `CORPUS_EMBEDDINGS_DIR` is
+  set and points elsewhere.
+- **Rollout**: set `CORPUS_SEMANTIC_DIR` to the same absolute path as well, until no corpus can
+  run an older toolkit. Older readers know only that name and would otherwise serve
+  keyword-only, silently. See MIGRATION.md.
+- **`selftest()`** checks the new precedence and now restores both variables instead of
+  clearing `CORPUS_SEMANTIC_DIR`.
+- Additive; with neither variable set nothing moves. The FTS cache key is unchanged.
+
 ## v1.38.0 — 2026-11-19
 
 ### Changed — the corpora manifest lists `states-career-technical-education`
