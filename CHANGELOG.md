@@ -21,7 +21,11 @@ runs, so the deep check is refused (403) to requests carrying a forwarding heade
 (`X-Forwarded-For`, `Cf-Connecting-Ip`, ...): no sqlite or encoder work and no container
 paths for callers from outside the pod network. The embeddings and encoder checks apply
 to corpora declaring `plugins.semantic_search_module`, the FTS check to the file backend.
-Additive: a probe moves to it when a deployment switches, nothing changes until then. Rules
+Probes move to it when a deployment switches. **Rollback coupling:** the route exists only
+in images built on this version or later. Switch a deployment's probes (and add `MIN_DOCS`)
+only after its toolkit pin is at or above this version everywhere it can be promoted, and
+before rolling its image back below this version, revert the probes to the old chain first;
+otherwise every startup/readiness probe 404s and the rollback takes the corpus offline. Rules
 table in `docs/mcp-interface-contract.md` and `corpus_toolkit/mcp/health.py`.
 
 ## v1.38.0 — 2026-11-19

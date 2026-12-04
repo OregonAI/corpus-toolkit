@@ -1064,6 +1064,14 @@ floor inline (`n >= 200`). A deployment that switches its probe to this route mu
 `MIN_DOCS` with the same number in the same change; left unset, the check fails rather than
 falling back to a floor of 1.
 
+**Rollback coupling.** The route exists only in images built on the toolkit version that
+added it or later. Where the image tag and the probe manifest are promoted separately (Kargo
+freight, a GitOps repo), switch a deployment's probes only once its toolkit pin is at or
+above that version in every stage it can be promoted to, and treat "revert the probes to the
+old chain" as a required first step of rolling the image back below that version. A rollback
+that skips it leaves every startup/readiness probe on a 404: startup kills the pod and
+readiness pulls every replica.
+
 200 when every applicable check passes, 503 otherwise, with a JSON body either way:
 
 ```json
