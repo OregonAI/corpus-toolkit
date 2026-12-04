@@ -9,8 +9,8 @@ Oregon-specific tool, wording, or citation logic here).
   corpus-mcp-serve --config _meta/corpus.yml --http --host 0.0.0.0 --port 8080
   corpus-mcp-serve --config _meta/corpus.yml --http --public-hostname mcp.example.com
 
-With --http, GET <path>/healthz answers 200/503 for orchestrator probes (MIN_DOCS from the
-environment); see corpus_toolkit/mcp/health.py.
+With --http, GET <path>/healthz answers 200/503 for orchestrator probes (MIN_DOCS, the
+corpus's document floor, must be set in the environment); see corpus_toolkit/mcp/health.py.
 
 Requires the `mcp` SDK: `pip install corpus-toolkit[mcp]`. The query engine
 itself (framework.py) is stdlib-only and can be exercised without it.

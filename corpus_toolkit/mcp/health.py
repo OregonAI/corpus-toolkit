@@ -16,8 +16,11 @@ deployment's expectations, because a healthcheck that cannot fail is worse than 
   GET <path> answers 400/405/406                implicit: this route is served by the same
                                                 app, mounted next to the verified MCP path
   `select count(*) from docs` >= floor          `fts_docs >= fts_min_docs`, the floor from
-                                                the MIN_DOCS env var (each corpus has its
-                                                own); unset means 1, an empty index fails
+                                                the MIN_DOCS env var. The chains hard-code
+                                                each corpus's floor inline, so a deployment
+                                                switching to this route must ADD MIN_DOCS
+                                                with that number; unset is a failure, not
+                                                a default
   meta.json + vectors.i8.npy exist, n_chunks>0  same, read from `semantic.search.artifact_dir`
                                                 (CORPUS_SEMANTIC_DIR honoured, as at serve)
   encoder /info fetched, `|| true`              unreachable (no URL, connection error, HTTP
@@ -64,10 +67,17 @@ def healthz_path(mcp_path: str) -> str:
     return mcp_path.rstrip("/") + "/healthz"
 
 
-def _min_docs(env) -> tuple[int | None, str | None]:
+def _min_docs(env, *, required: bool) -> tuple[int | None, str | None]:
     raw = env.get(MIN_DOCS_ENV)
     if raw is None or raw.strip() == "":
-        return 1, None
+        if not required:
+            return None, None
+        # Not defaulted either. The chains this replaces hard-code each corpus's floor
+        # inline (`n >= 200`, `n >= 50000`), and no deployment sets MIN_DOCS today; a
+        # default of 1 would quietly drop the truncated-index guard to "any document" on
+        # the first deployment that switched its probe without also adding the env var.
+        return None, (f"{MIN_DOCS_ENV} is unset; set it to this corpus's document floor "
+                      f"(the `n >= N` in its old healthcheck chain)")
     try:
         value = int(raw)
     except ValueError:
@@ -172,12 +182,13 @@ def check(config, *, deep: bool = True, env=None) -> tuple[bool, dict]:
     failures: list[str] = []
     body: dict = {"ok": False, "deep": True}
 
-    min_docs, err = _min_docs(env)
+    file_backend = not getattr(config, "retrieval_module", None)
+    min_docs, err = _min_docs(env, required=file_backend)
     body["fts_min_docs"] = min_docs
     if err:
         failures.append(err)
 
-    if getattr(config, "retrieval_module", None):
+    if not file_backend:
         body["fts_docs"] = None
         body["head"] = None
     else:

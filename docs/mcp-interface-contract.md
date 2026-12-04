@@ -1055,9 +1055,14 @@ the same rules (implemented in `corpus_toolkit/mcp/health.py`, whose header has 
 
 | check | fails when | applies to |
 |---|---|---|
-| FTS | `count(*) from docs` < `MIN_DOCS` (env; unset = 1, non-integer = failure), or `fts.db` missing/unreadable | built-in file backend (no `plugins.retrieval_module`) |
+| FTS | `count(*) from docs` < `MIN_DOCS` (env; unset or non-integer = failure), or `fts.db` missing/unreadable | built-in file backend (no `plugins.retrieval_module`) |
 | embeddings | `meta.json` or `vectors.i8.npy` missing under `artifact_dir()` (honours `CORPUS_SEMANTIC_DIR`), or `n_chunks` <= 0 | corpora declaring `plugins.semantic_search_module` |
 | encoder | `CORPUS_SEMANTIC_ENCODER_URL` `/info` answers with a different `model` or `dim` than `meta.json`, or with something that is not JSON. **Unreachable is not a failure.** | same |
+
+`MIN_DOCS` is not set by any existing deployment: the old chains hard-code each corpus's
+floor inline (`n >= 200`). A deployment that switches its probe to this route must add
+`MIN_DOCS` with the same number in the same change; left unset, the check fails rather than
+falling back to a floor of 1.
 
 200 when every applicable check passes, 503 otherwise, with a JSON body either way:
 

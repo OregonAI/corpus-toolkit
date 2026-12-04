@@ -103,14 +103,14 @@ def test_healthy_corpus_reports_every_field(tmp_path, encoder):
 
 def test_encoder_url_unset_is_not_a_failure(tmp_path):
     """The chain fetched an empty URL, failed, and `|| true` swallowed it."""
-    ok, body = health.check(_corpus(tmp_path), env={})
+    ok, body = health.check(_corpus(tmp_path), env={"MIN_DOCS": "1"})
     assert ok, body
     assert body["encoder"] == {"reachable": False, "model_match": None}
 
 
 def test_encoder_unreachable_is_not_a_failure(tmp_path):
     ok, body = health.check(_corpus(tmp_path), env={
-        "CORPUS_SEMANTIC_ENCODER_URL": f"http://127.0.0.1:{_free_port()}"})
+        "MIN_DOCS": "1", "CORPUS_SEMANTIC_ENCODER_URL": f"http://127.0.0.1:{_free_port()}"})
     assert ok, body
     assert body["encoder"]["reachable"] is False
 
@@ -119,14 +119,15 @@ def test_encoder_http_error_counts_as_unreachable(tmp_path, encoder):
     """urlopen raises on a 5xx, which the chain's `|| true` swallowed."""
     url, set_answer = encoder
     set_answer(b"down", status=503)
-    ok, body = health.check(_corpus(tmp_path), env={"CORPUS_SEMANTIC_ENCODER_URL": url})
+    ok, body = health.check(_corpus(tmp_path),
+                            env={"MIN_DOCS": "1", "CORPUS_SEMANTIC_ENCODER_URL": url})
     assert ok, body
     assert body["encoder"]["reachable"] is False
 
 
 def test_semantic_off_skips_embeddings_and_encoder(tmp_path):
     cfg = _corpus(tmp_path, semantic=False, meta=False, vectors=False)
-    ok, body = health.check(cfg, env={})
+    ok, body = health.check(cfg, env={"MIN_DOCS": "1"})
     assert ok, body
     assert body["semantic"] == "off"
     assert body["embeddings"] is None and body["encoder"] is None
@@ -160,10 +161,26 @@ def test_below_min_docs_fails(tmp_path):
     _fails(_corpus(tmp_path, docs=9), {"MIN_DOCS": "10"}, "below MIN_DOCS=10")
 
 
-def test_empty_index_fails_with_min_docs_unset(tmp_path):
-    """Unset floor is 1, not 0: an empty index serving green is the failure MIN_DOCS exists for."""
-    body = _fails(_corpus(tmp_path, docs=0), {}, "below MIN_DOCS=1")
+def test_empty_index_fails_at_the_lowest_floor(tmp_path):
+    body = _fails(_corpus(tmp_path, docs=0), {"MIN_DOCS": "1"}, "below MIN_DOCS=1")
     assert body["fts_min_docs"] == 1
+
+
+def test_unset_min_docs_fails_on_the_file_backend(tmp_path):
+    """The chains hard-code each corpus's floor (`n >= 200`); no deployment sets MIN_DOCS.
+    Defaulting it would silently drop the truncated-index guard on the first deployment
+    that switched its probe without adding the variable. A healthy index still fails."""
+    body = _fails(_corpus(tmp_path, docs=10), {}, "MIN_DOCS is unset")
+    assert body["fts_min_docs"] is None
+    assert body["fts_docs"] == 10
+
+
+def test_unset_min_docs_is_fine_without_the_file_backend(tmp_path):
+    """No fts.db to count, so no floor to require."""
+    cfg = _corpus(tmp_path, retrieval_module="src.api:Backend")
+    ok, body = health.check(cfg, env={})
+    assert ok, body
+    assert body["fts_min_docs"] is None
 
 
 def test_unparseable_min_docs_fails_rather_than_defaulting(tmp_path):
@@ -245,7 +262,8 @@ def _get(url, headers=None):
         return e.code, json.loads(e.read())
 
 
-def test_mounted_route_answers_200_then_503_and_ignores_the_host_allow_list(tmp_path):
+def test_mounted_route_answers_200_then_503_and_ignores_the_host_allow_list(tmp_path,
+                                                                          monkeypatch):
     """Real server, real socket. A probe from the orchestrator carries the pod IP as Host,
     which the SDK's DNS-rebinding allow-list would 421; the healthz route must not sit
     behind it. And the MCP route must still be where it was."""
@@ -253,6 +271,7 @@ def test_mounted_route_answers_200_then_503_and_ignores_the_host_allow_list(tmp_
 
     from corpus_toolkit.mcp import sdk
 
+    monkeypatch.setenv("MIN_DOCS", "1")
     cfg = _corpus(tmp_path, docs=3)
     security = sdk.TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
