@@ -96,6 +96,30 @@ Kubernetes deployment started the corpora before the encoder.
   first search it says `not loaded yet`. Additive; the contract stays v1, but parity
   tooling that diffs `corpus_overview` across builds sees the new key.
 
+### Added — `GET <path>/healthz` on `corpus-mcp-serve --http` (corpus-toolkit#228)
+
+Each corpus's healthcheck was a chain of five or six `python3 -c` processes (MCP probe, FTS
+count, embeddings artifact, encoder `/info`, model/dim comparison importing numpy), copied into
+every deployment. The server now answers the same rules itself at `--path` + `/healthz`
+(`/oregon-audits/mcp/healthz`): 200 or 503 with a JSON body naming `fts_docs`, `fts_min_docs`,
+`head`, `embeddings`, `encoder`, `semantic` and the `failures`. The floor is `MIN_DOCS` from the
+environment. No deployment sets it today (each chain hard-codes its floor inline, e.g.
+`n >= 200`), so switching a probe to this route means adding `MIN_DOCS` with that number; on
+the file backend an unset or non-integer `MIN_DOCS` is a failure, never a default. An
+unreachable encoder is still not a failure; a reachable one with a different model or dim still
+is. `?deep=0` is a liveness answer that reads nothing and needs no threadpool worker. The
+route is reachable through any tunnel that forwards `<prefix>/mcp...` as soon as this version
+runs, so the deep check is refused (403) to requests carrying a forwarding header
+(`X-Forwarded-For`, `Cf-Connecting-Ip`, ...): no sqlite or encoder work and no container
+paths for callers from outside the pod network. The embeddings and encoder checks apply
+to corpora declaring `plugins.semantic_search_module`, the FTS check to the file backend.
+Probes move to it when a deployment switches. **Rollback coupling:** the route exists only
+in images built on this version or later. Switch a deployment's probes (and add `MIN_DOCS`)
+only after its toolkit pin is at or above this version everywhere it can be promoted, and
+before rolling its image back below this version, revert the probes to the old chain first;
+otherwise every startup/readiness probe 404s and the rollback takes the corpus offline. Rules
+table in `docs/mcp-interface-contract.md` and `corpus_toolkit/mcp/health.py`.
+
 ## v1.38.0 — 2026-11-19
 
 ### Changed — the corpora manifest lists `states-career-technical-education`

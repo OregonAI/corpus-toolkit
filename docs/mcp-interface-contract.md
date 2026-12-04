@@ -1062,6 +1062,56 @@ the hook and registering nothing is likewise an error rather than a no-op.
    check" and "is not there" are opposite answers and must never collapse
    into one message.
 
+## `GET <path>/healthz` (streamable-HTTP only, corpus-toolkit#228)
+
+Not an MCP tool: a plain HTTP route `corpus-mcp-serve --http` adds next to the MCP mount, at
+`--path` + `/healthz` (`/oregon-audits/mcp` -> `/oregon-audits/mcp/healthz`), for orchestrator
+probes. It replaces the per-corpus shell chain of `python3 -c` checks with one GET and applies
+the same rules (implemented in `corpus_toolkit/mcp/health.py`, whose header has the table):
+
+| check | fails when | applies to |
+|---|---|---|
+| FTS | `count(*) from docs` < `MIN_DOCS` (env; unset or non-integer = failure), or `fts.db` missing/unreadable | built-in file backend (no `plugins.retrieval_module`) |
+| embeddings | `meta.json` or `vectors.i8.npy` missing under `artifact_dir()` (honours `CORPUS_SEMANTIC_DIR`), or `n_chunks` <= 0 | corpora declaring `plugins.semantic_search_module` |
+| encoder | `CORPUS_SEMANTIC_ENCODER_URL` `/info` answers with a different `model` or `dim` than `meta.json`, or with something that is not JSON. **Unreachable is not a failure.** | same |
+
+`MIN_DOCS` is not set by any existing deployment: the old chains hard-code each corpus's
+floor inline (`n >= 200`). A deployment that switches its probe to this route must add
+`MIN_DOCS` with the same number in the same change; left unset, the check fails rather than
+falling back to a floor of 1.
+
+**Rollback coupling.** The route exists only in images built on the toolkit version that
+added it or later. Where the image tag and the probe manifest are promoted separately (Kargo
+freight, a GitOps repo), switch a deployment's probes only once its toolkit pin is at or
+above that version in every stage it can be promoted to, and treat "revert the probes to the
+old chain" as a required first step of rolling the image back below that version. A rollback
+that skips it leaves every startup/readiness probe on a 404: startup kills the pod and
+readiness pulls every replica.
+
+200 when every applicable check passes, 503 otherwise, with a JSON body either way:
+
+```json
+{"ok": true, "deep": true, "fts_docs": 83750, "fts_min_docs": 50000, "head": "<sha>",
+ "semantic": "on", "embeddings": {"n_chunks": 211102, "model": "BAAI/bge-m3", "dim": 1024},
+ "encoder": {"reachable": true, "model_match": true}, "failures": []}
+```
+
+`head` is the commit the FTS index was built at, read from the index (no git subprocess).
+`?deep=0` answers `{"ok": true, "deep": false}` without reading anything, on the event loop
+rather than in the threadpool, so a liveness probe never queues behind slow deep checks.
+The route sits outside the SDK's Host/Origin allow-list, so a probe that arrives with the
+pod IP as `Host` is answered instead of 421'd.
+
+**Exposure.** The route is mounted whenever `--http` is, under the MCP path, so a
+path-routing tunnel that forwards `<prefix>/mcp...` makes it reachable from the internet,
+unauthenticated, as soon as a deployment runs this version (whether or not a probe uses it).
+The deep check therefore answers only direct callers: a request carrying any of
+`Forwarded`, `X-Forwarded-For`, `X-Real-Ip`, `Cf-Connecting-Ip` or `Cf-Ray` gets `403` with
+no check run and nothing about the container in the body. `?deep=0` is answered to anyone.
+Kubelet `httpGet` and Compose `curl` probes send none of those headers. A proxy that adds
+none of them would see the deep body, which names container paths, the index commit and
+encoder reachability; do not route this path through such a proxy.
+
 ## Versioning
 
 Contract version is declared in corpus.yml and reported by

@@ -94,7 +94,9 @@ keyword-only until restarted, even once the encoder answered. Now:
   probes — so before the first search it says `not loaded yet`.
 
 Corpora that enable this should still assert `available()` in their healthcheck rather than
-trusting that a green container means semantic search is running.
+trusting that a green container means semantic search is running. `GET <path>/healthz`
+(`docs/mcp-interface-contract.md`) checks the artifact and the encoder's model/dim, but it
+does not load the index, so it does not replace that assertion.
 
 ### 2. Pin `--backend` for production builds
 
