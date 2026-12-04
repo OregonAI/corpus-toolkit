@@ -1068,9 +1068,20 @@ the same rules (implemented in `corpus_toolkit/mcp/health.py`, whose header has 
 ```
 
 `head` is the commit the FTS index was built at, read from the index (no git subprocess).
-`?deep=0` answers `{"ok": true, "deep": false}` without reading anything: a liveness check.
+`?deep=0` answers `{"ok": true, "deep": false}` without reading anything, on the event loop
+rather than in the threadpool, so a liveness probe never queues behind slow deep checks.
 The route sits outside the SDK's Host/Origin allow-list, so a probe that arrives with the
 pod IP as `Host` is answered instead of 421'd.
+
+**Exposure.** The route is mounted whenever `--http` is, under the MCP path, so a
+path-routing tunnel that forwards `<prefix>/mcp...` makes it reachable from the internet,
+unauthenticated, as soon as a deployment runs this version (whether or not a probe uses it).
+The deep check therefore answers only direct callers: a request carrying any of
+`Forwarded`, `X-Forwarded-For`, `X-Real-Ip`, `Cf-Connecting-Ip` or `Cf-Ray` gets `403` with
+no check run and nothing about the container in the body. `?deep=0` is answered to anyone.
+Kubelet `httpGet` and Compose `curl` probes send none of those headers. A proxy that adds
+none of them would see the deep body, which names container paths, the index commit and
+encoder reachability; do not route this path through such a proxy.
 
 ## Versioning
 

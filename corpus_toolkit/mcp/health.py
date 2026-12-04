@@ -36,7 +36,9 @@ TWO DELIBERATE SCOPE RULES, both of which leave every deployed corpus on the cha
     `plugins.retrieval_module` has no `fts.db` to count.
 
 `?deep=0` is a liveness answer: 200 if the process can serve a request at all, nothing read
-from disk or network. Use it for a liveness probe, the full check for readiness/startup.
+from disk or network, answered on the event loop. Use it for a liveness probe, the full
+check for readiness/startup. The full check is refused (403) to requests that arrive
+through a forwarding proxy; see mount().
 
 Never raises out of `check()`: every error becomes a named failure in the body, because a
 probe that throws reports a 500 whose cause is in a log nobody is reading.
@@ -206,22 +208,52 @@ def check(config, *, deep: bool = True, env=None) -> tuple[bool, dict]:
     return body["ok"], body
 
 
+# Headers a forwarding proxy adds and a kubelet/compose probe never sends. cloudflared adds
+# Cf-Connecting-Ip and X-Forwarded-For to every request it forwards, and a client on the far
+# side cannot remove a header the proxy adds, so their presence marks the request as having
+# come through the tunnel rather than from the pod network.
+PROXY_HEADERS = ("forwarded", "x-forwarded-for", "x-real-ip", "cf-connecting-ip", "cf-ray")
+
+
+def proxied(headers) -> bool:
+    return any(h in headers for h in PROXY_HEADERS)
+
+
 def mount(app, config, mcp_path: str) -> str:
     """Add the healthz route to a built streamable-HTTP app; returns the path it is at.
 
-    A plain (sync) endpoint, so Starlette runs it in its threadpool: the checks do a
-    sqlite count and up to ENCODER_TIMEOUT_SECONDS of network wait, neither of which may
-    block the event loop serving MCP traffic.
-
     Added as a route on the app itself, not through the MCP SDK, so it sits outside the
     SDK's transport security: an orchestrator probe arrives with the pod IP as its Host
-    header, which the DNS-rebinding allow-list would answer with 421."""
+    header, which the DNS-rebinding allow-list would answer with 421.
+
+    THE DEEP CHECK IS NOT ANSWERED THROUGH A PROXY. The route is under the MCP mount, so a
+    path-routing tunnel that forwards `<prefix>/mcp...` makes it reachable from the
+    internet, unauthenticated, from the moment this version ships -- whether or not any
+    probe uses it. The deep check runs a sqlite count and an encoder fetch of up to
+    ENCODER_TIMEOUT_SECONDS against the encoder every corpus shares, and its failures name
+    container paths. So a request carrying a forwarding header (PROXY_HEADERS) gets 403 for
+    the deep check; `?deep=0` is answered to anyone, because it reads nothing.
+
+    AN ASYNC ENDPOINT. `?deep=0` and the proxy refusal are answered on the event loop
+    without a threadpool worker, so a liveness probe never queues behind deep checks that
+    are holding workers on a slow encoder. Only the deep check goes to the threadpool,
+    because it does blocking I/O that must not stall the loop serving MCP traffic."""
+    from starlette.concurrency import run_in_threadpool
     from starlette.responses import JSONResponse
     from starlette.routing import Route
 
-    def healthz(request):
+    async def healthz(request):
         deep = request.query_params.get("deep", "1").strip().lower() not in ("0", "false", "no")
-        ok, body = check(config, deep=deep)
+        if not deep:
+            ok, body = check(config, deep=False)
+            return JSONResponse(body, status_code=200)
+        if proxied(request.headers):
+            return JSONResponse(
+                {"ok": None, "deep": True,
+                 "error": "the deep check is answered only to direct (unproxied) callers; "
+                          "use ?deep=0 for a liveness answer"},
+                status_code=403)
+        ok, body = await run_in_threadpool(check, config, deep=True)
         return JSONResponse(body, status_code=200 if ok else 503)
 
     path = healthz_path(mcp_path)

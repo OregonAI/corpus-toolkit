@@ -368,3 +368,95 @@ def test_corpus_mcp_serve_main_serves_healthz_through_the_cors_wrap(tmp_path, mo
     assert seen["body"]["ok"] is True and seen["body"]["fts_docs"] == 1
     assert seen["acao"] == origin, "the probed app was not the CORS-wrapped one main() serves"
     assert seen["shallow"] == (200, {"ok": True, "deep": False})
+
+
+# ------------------------------------------------------------------------- exposure, liveness
+
+def _serve_mounted(app, port):
+    import uvicorn
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port,
+                                           log_level="error"))
+    threading.Thread(target=server.run, daemon=True).start()
+    for _ in range(100):
+        if server.started:
+            return server
+        time.sleep(0.05)
+    raise RuntimeError("server did not start")
+
+
+@pytest.fixture
+def mounted(tmp_path, monkeypatch):
+    """A built app with the route mounted, on a real socket. Yields the healthz URL."""
+    from corpus_toolkit.mcp import sdk
+
+    monkeypatch.setenv("MIN_DOCS", "1")
+    cfg = _corpus(tmp_path, docs=3, semantic=False)
+    port = _free_port()
+    app = sdk.build_http_app(sdk.Server("test"),
+                             sdk.http_kwargs(host="127.0.0.1", port=port, path="/c/mcp",
+                                             transport_security=None))
+
+    def serve():
+        path = health.mount(app, cfg, "/c/mcp")
+        return _serve_mounted(app, port), f"http://127.0.0.1:{port}{path}"
+
+    servers = []
+
+    def start():
+        srv, url = serve()
+        servers.append(srv)
+        return url
+
+    yield start
+    for s in servers:
+        s.should_exit = True
+
+
+@pytest.mark.parametrize("header", [
+    {"X-Forwarded-For": "203.0.113.7"},
+    {"Cf-Connecting-Ip": "203.0.113.7"},
+    {"Forwarded": "for=203.0.113.7"},
+    {"X-Real-Ip": "203.0.113.7"},
+    {"Cf-Ray": "abc-SEA"},
+])
+def test_deep_check_is_refused_through_a_proxy_and_leaks_nothing(mounted, header):
+    """A tunnel forwarding <prefix>/mcp... reaches this route. A proxied deep request must
+    not run the sqlite/encoder work nor see container paths; liveness is still answered."""
+    url = mounted()
+    status, body = _get(url, header)
+    assert status == 403, body
+    assert "fts_docs" not in body and "failures" not in body
+    assert "/" not in json.dumps({k: v for k, v in body.items() if k != "error"})
+    assert _get(url + "?deep=0", header) == (200, {"ok": True, "deep": False})
+    # And the same route still answers the deep check to a direct caller.
+    status, body = _get(url)
+    assert status == 200 and body["fts_docs"] == 3
+
+
+def test_liveness_does_not_wait_for_a_threadpool_worker(mounted, monkeypatch):
+    """?deep=0 must answer while every deep check is stuck (encoder blackholed, workers
+    exhausted). Simulated by making the threadpool hand-off never return: a deep request
+    then hangs, and a liveness request must still be answered at once."""
+    import asyncio
+
+    import starlette.concurrency
+
+    async def never(*a, **k):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(starlette.concurrency, "run_in_threadpool", never)
+    url = mounted()
+    stuck = threading.Thread(target=lambda: _get_quiet(url), daemon=True)
+    stuck.start()
+    time.sleep(0.2)
+    assert stuck.is_alive(), "the deep check did not go through the threadpool hand-off"
+    t0 = time.monotonic()
+    assert _get(url + "?deep=0") == (200, {"ok": True, "deep": False})
+    assert time.monotonic() - t0 < 2
+
+
+def _get_quiet(url):
+    try:
+        urllib.request.urlopen(url, timeout=5).read()
+    except Exception:                                          # noqa: BLE001
+        pass

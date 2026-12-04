@@ -13,7 +13,11 @@ every deployment. The server now answers the same rules itself at `--path` + `/h
 `head`, `embeddings`, `encoder`, `semantic` and the `failures`. The floor is `MIN_DOCS` from the
 environment (unset means 1; a value that is not an integer fails rather than defaulting). An
 unreachable encoder is still not a failure; a reachable one with a different model or dim still
-is. `?deep=0` is a liveness answer that reads nothing. The embeddings and encoder checks apply
+is. `?deep=0` is a liveness answer that reads nothing and needs no threadpool worker. The
+route is reachable through any tunnel that forwards `<prefix>/mcp...` as soon as this version
+runs, so the deep check is refused (403) to requests carrying a forwarding header
+(`X-Forwarded-For`, `Cf-Connecting-Ip`, ...): no sqlite or encoder work and no container
+paths for callers from outside the pod network. The embeddings and encoder checks apply
 to corpora declaring `plugins.semantic_search_module`, the FTS check to the file backend.
 Additive: a probe moves to it when a deployment switches, nothing changes until then. Rules
 table in `docs/mcp-interface-contract.md` and `corpus_toolkit/mcp/health.py`.
