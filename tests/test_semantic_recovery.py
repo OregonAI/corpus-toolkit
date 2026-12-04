@@ -392,6 +392,24 @@ def test_a_legacy_module_without_status_is_reported_from_available(corpus):
         "reason": "semantic module reports unavailable"}
 
 
+def test_a_legacy_module_whose_available_raises_does_not_break_corpus_overview(corpus):
+    """corpus_overview is the mandatory front door; a custom module's failure must cost it
+    the `semantic` field, never the call."""
+    fw = CorpusFramework(load_config(str(corpus / "_meta" / "corpus.yml")))
+
+    class _Raises:
+        def available(self):
+            raise RuntimeError("lazy load blew up")
+
+        def rank(self, q, w):
+            return []
+
+    fw._semantic = _Raises()
+    assert fw.corpus_overview()["semantic"] == {
+        "available": False, "encoder_model": None,
+        "reason": "semantic module available() raised RuntimeError"}
+
+
 def test_semantic_mode_falls_back_to_keyword_when_the_encoder_fails_mid_search(corpus):
     """available() said yes, then the ranker had nothing: serve the keyword ranking, as
     the up-front degrade does, rather than [] for words that are in the corpus."""

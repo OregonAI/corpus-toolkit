@@ -377,7 +377,14 @@ class CorpusFramework:
             out.setdefault("encoder_model", None)
             return out
         avail = getattr(sem, "available", None)
-        ok = bool(avail()) if callable(avail) else True
+        try:
+            ok = bool(avail()) if callable(avail) else True
+        except Exception as e:                           # noqa: BLE001
+            # corpus_overview is the front door and never called into the semantic module
+            # before #226: a legacy module whose available() raises must cost it this
+            # field, not the whole call.
+            return {"available": False, "encoder_model": None,
+                    "reason": f"semantic module available() raised {type(e).__name__}"}
         return {"available": ok, "encoder_model": None,
                 "reason": None if ok else "semantic module reports unavailable"}
 
