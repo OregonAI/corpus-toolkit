@@ -1,0 +1,296 @@
+"""`GET <path>/healthz` (corpus-toolkit#228): the compose healthcheck chain's rules, in-process.
+
+One test per way the chain could fail, one per way it deliberately could NOT (an unreachable
+encoder), and a real-socket test of the mounted route, because the route's two load-bearing
+properties -- where it is mounted and that the SDK's Host allow-list does not 421 a probe --
+are behaviours a direct call to `check()` cannot see.
+"""
+import http.server
+import json
+import socket
+import sqlite3
+import threading
+import time
+import urllib.error
+import urllib.request
+from types import SimpleNamespace
+
+import pytest
+
+from corpus_toolkit.mcp import health
+
+MODEL, DIM = "BAAI/bge-m3", 1024
+
+
+def _corpus(tmp_path, *, docs=10, semantic=True, n_chunks=5, vectors=True,
+            meta=True, retrieval_module=None):
+    """A corpus root with the on-disk shape the chain reads, and a config pointing at it."""
+    cache = tmp_path / "_meta" / ".cache"
+    cache.mkdir(parents=True)
+    con = sqlite3.connect(cache / "fts.db")
+    con.execute("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)")
+    con.execute("INSERT INTO meta VALUES ('state', 'abc123:deadbeef')")
+    con.execute("CREATE TABLE docs (id TEXT)")
+    con.executemany("INSERT INTO docs VALUES (?)", [(str(i),) for i in range(docs)])
+    con.commit()
+    con.close()
+    emb = tmp_path / "_meta" / "embeddings"
+    emb.mkdir(parents=True)
+    if meta:
+        (emb / "meta.json").write_text(json.dumps(
+            {"n_chunks": n_chunks, "model": MODEL, "dim": DIM, "backend": "remote"}))
+    if vectors:
+        (emb / "vectors.i8.npy").write_bytes(b"\x93NUMPY")
+    return SimpleNamespace(
+        root=tmp_path,
+        semantic_search_module="corpus_toolkit.semantic.search" if semantic else None,
+        retrieval_module=retrieval_module)
+
+
+@pytest.fixture(autouse=True)
+def _no_semantic_dir_override(monkeypatch):
+    # artifact_dir() honours CORPUS_SEMANTIC_DIR first; a developer's shell must not
+    # point these tests at a real artifact.
+    monkeypatch.delenv("CORPUS_SEMANTIC_DIR", raising=False)
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@pytest.fixture
+def encoder():
+    """A stand-in encoder whose /info answer each test sets. Yields (url, set_answer)."""
+    answer = {"body": json.dumps({"model": MODEL, "dim": DIM}).encode(), "status": 200}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(answer["status"] if self.path == "/info" else 404)
+            self.end_headers()
+            if self.path == "/info":
+                self.wfile.write(answer["body"])
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def set_answer(body, status=200):
+        answer["body"] = body if isinstance(body, bytes) else json.dumps(body).encode()
+        answer["status"] = status
+
+    yield f"http://127.0.0.1:{srv.server_address[1]}", set_answer
+    srv.shutdown()
+
+
+# ------------------------------------------------------------------------- passing cases
+
+def test_healthy_corpus_reports_every_field(tmp_path, encoder):
+    url, _ = encoder
+    ok, body = health.check(_corpus(tmp_path, docs=10),
+                            env={"MIN_DOCS": "10", "CORPUS_SEMANTIC_ENCODER_URL": url})
+    assert ok, body
+    assert body["failures"] == []
+    assert body["fts_docs"] == 10 and body["fts_min_docs"] == 10
+    assert body["head"] == "abc123"
+    assert body["embeddings"] == {"n_chunks": 5, "model": MODEL, "dim": DIM}
+    assert body["encoder"] == {"reachable": True, "model_match": True}
+    assert body["semantic"] == "on"
+
+
+def test_encoder_url_unset_is_not_a_failure(tmp_path):
+    """The chain fetched an empty URL, failed, and `|| true` swallowed it."""
+    ok, body = health.check(_corpus(tmp_path), env={})
+    assert ok, body
+    assert body["encoder"] == {"reachable": False, "model_match": None}
+
+
+def test_encoder_unreachable_is_not_a_failure(tmp_path):
+    ok, body = health.check(_corpus(tmp_path), env={
+        "CORPUS_SEMANTIC_ENCODER_URL": f"http://127.0.0.1:{_free_port()}"})
+    assert ok, body
+    assert body["encoder"]["reachable"] is False
+
+
+def test_encoder_http_error_counts_as_unreachable(tmp_path, encoder):
+    """urlopen raises on a 5xx, which the chain's `|| true` swallowed."""
+    url, set_answer = encoder
+    set_answer(b"down", status=503)
+    ok, body = health.check(_corpus(tmp_path), env={"CORPUS_SEMANTIC_ENCODER_URL": url})
+    assert ok, body
+    assert body["encoder"]["reachable"] is False
+
+
+def test_semantic_off_skips_embeddings_and_encoder(tmp_path):
+    cfg = _corpus(tmp_path, semantic=False, meta=False, vectors=False)
+    ok, body = health.check(cfg, env={})
+    assert ok, body
+    assert body["semantic"] == "off"
+    assert body["embeddings"] is None and body["encoder"] is None
+
+
+def test_non_file_backend_skips_the_fts_count(tmp_path):
+    cfg = _corpus(tmp_path, docs=0, retrieval_module="src.api:Backend")
+    ok, body = health.check(cfg, env={"MIN_DOCS": "500"})
+    assert ok, body
+    assert body["fts_docs"] is None
+
+
+def test_shallow_check_reads_nothing(tmp_path):
+    """?deep=0 must answer even when everything the deep check reads is missing."""
+    cfg = SimpleNamespace(root=tmp_path / "does-not-exist",
+                          semantic_search_module="x", retrieval_module=None)
+    assert health.check(cfg, deep=False, env={}) == (True, {"ok": True, "deep": False})
+
+
+# ------------------------------------------------------------------------- failure modes
+
+def _fails(cfg, env, needle):
+    ok, body = health.check(cfg, env=env)
+    assert not ok, body
+    assert body["ok"] is False
+    assert any(needle in f for f in body["failures"]), body["failures"]
+    return body
+
+
+def test_below_min_docs_fails(tmp_path):
+    _fails(_corpus(tmp_path, docs=9), {"MIN_DOCS": "10"}, "below MIN_DOCS=10")
+
+
+def test_empty_index_fails_with_min_docs_unset(tmp_path):
+    """Unset floor is 1, not 0: an empty index serving green is the failure MIN_DOCS exists for."""
+    body = _fails(_corpus(tmp_path, docs=0), {}, "below MIN_DOCS=1")
+    assert body["fts_min_docs"] == 1
+
+
+def test_unparseable_min_docs_fails_rather_than_defaulting(tmp_path):
+    _fails(_corpus(tmp_path, docs=10), {"MIN_DOCS": "5O000"}, "not an integer")
+
+
+def test_missing_fts_index_fails(tmp_path):
+    cfg = _corpus(tmp_path)
+    (tmp_path / "_meta" / ".cache" / "fts.db").unlink()
+    _fails(cfg, {}, "no FTS index")
+
+
+def test_corrupt_fts_index_fails(tmp_path):
+    cfg = _corpus(tmp_path)
+    (tmp_path / "_meta" / ".cache" / "fts.db").write_bytes(b"not a sqlite file" * 100)
+    _fails(cfg, {}, "FTS index unreadable")
+
+
+def test_missing_embeddings_meta_fails(tmp_path):
+    _fails(_corpus(tmp_path, meta=False), {}, "no embeddings meta.json")
+
+
+def test_missing_embeddings_vectors_fails(tmp_path):
+    _fails(_corpus(tmp_path, vectors=False), {}, "no embeddings vectors")
+
+
+def test_zero_chunks_fails(tmp_path):
+    _fails(_corpus(tmp_path, n_chunks=0), {}, "no chunks")
+
+
+def test_unreadable_embeddings_meta_fails(tmp_path):
+    cfg = _corpus(tmp_path)
+    (tmp_path / "_meta" / "embeddings" / "meta.json").write_text("{not json")
+    _fails(cfg, {}, "meta.json unreadable")
+
+
+def test_semantic_dir_override_is_honoured(tmp_path, monkeypatch):
+    """The artifact is read where the serve side reads it, so a volume mounted elsewhere
+    via CORPUS_SEMANTIC_DIR is checked rather than the empty default path."""
+    cfg = _corpus(tmp_path)
+    monkeypatch.setenv("CORPUS_SEMANTIC_DIR", str(tmp_path / "elsewhere"))
+    _fails(cfg, {}, "elsewhere")
+
+
+def test_reachable_encoder_with_wrong_model_fails(tmp_path, encoder):
+    url, set_answer = encoder
+    set_answer({"model": "some/other-model", "dim": DIM})
+    body = _fails(_corpus(tmp_path), {"CORPUS_SEMANTIC_ENCODER_URL": url}, "some/other-model")
+    assert body["encoder"] == {"reachable": True, "model_match": False}
+
+
+def test_reachable_encoder_with_wrong_dim_fails(tmp_path, encoder):
+    url, set_answer = encoder
+    set_answer({"model": MODEL, "dim": 768})
+    body = _fails(_corpus(tmp_path), {"CORPUS_SEMANTIC_ENCODER_URL": url}, "dim 768")
+    assert body["encoder"]["model_match"] is False
+
+
+def test_reachable_encoder_with_unparseable_info_fails(tmp_path, encoder):
+    """The chain wrote the bytes, then json.loads crashed and exited 1."""
+    url, set_answer = encoder
+    set_answer(b"<html>proxy error</html>")
+    _fails(_corpus(tmp_path), {"CORPUS_SEMANTIC_ENCODER_URL": url}, "not a usable answer")
+
+
+# ------------------------------------------------------------------------- the served route
+
+def test_healthz_path_sits_under_the_mcp_mount():
+    assert health.healthz_path("/oregon-audits/mcp") == "/oregon-audits/mcp/healthz"
+    assert health.healthz_path("/mcp/") == "/mcp/healthz"
+
+
+def _get(url, headers=None):
+    req = urllib.request.Request(url, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read())
+
+
+def test_mounted_route_answers_200_then_503_and_ignores_the_host_allow_list(tmp_path):
+    """Real server, real socket. A probe from the orchestrator carries the pod IP as Host,
+    which the SDK's DNS-rebinding allow-list would 421; the healthz route must not sit
+    behind it. And the MCP route must still be where it was."""
+    import uvicorn
+
+    from corpus_toolkit.mcp import sdk
+
+    cfg = _corpus(tmp_path, docs=3)
+    security = sdk.TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=["127.0.0.1:*"], allowed_origins=["http://127.0.0.1:*"])
+    port = _free_port()
+    kw = sdk.http_kwargs(host="127.0.0.1", port=port, path="/c/mcp",
+                         transport_security=security)
+    app = sdk.build_http_app(sdk.Server("test"), kw)
+    path = health.mount(app, cfg, "/c/mcp")
+    assert path == "/c/mcp/healthz"
+    assert "/c/mcp" in [getattr(r, "path", None) for r in app.routes]
+
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port,
+                                           log_level="error"))
+    threading.Thread(target=server.run, daemon=True).start()
+    for _ in range(100):
+        if server.started:
+            break
+        time.sleep(0.05)
+    try:
+        base = f"http://127.0.0.1:{port}{path}"
+        foreign_host = {"Host": "10.1.2.3:8000"}
+        # Proof the allow-list is live on this app, so the 200 below means something.
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/c/mcp", headers=foreign_host)
+        with pytest.raises(urllib.error.HTTPError) as rejected:
+            urllib.request.urlopen(req, timeout=10)
+        assert rejected.value.code == 421
+
+        status, body = _get(base, foreign_host)
+        assert status == 200, body
+        assert body["fts_docs"] == 3
+
+        (tmp_path / "_meta" / "embeddings" / "vectors.i8.npy").unlink()
+        status, body = _get(base, foreign_host)
+        assert status == 503, body
+        assert any("no embeddings vectors" in f for f in body["failures"])
+
+        status, body = _get(base + "?deep=0", foreign_host)
+        assert status == 200 and body == {"ok": True, "deep": False}
+    finally:
+        server.should_exit = True

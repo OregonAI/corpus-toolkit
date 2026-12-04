@@ -1046,6 +1046,32 @@ the hook and registering nothing is likewise an error rather than a no-op.
    check" and "is not there" are opposite answers and must never collapse
    into one message.
 
+## `GET <path>/healthz` (streamable-HTTP only, corpus-toolkit#228)
+
+Not an MCP tool: a plain HTTP route `corpus-mcp-serve --http` adds next to the MCP mount, at
+`--path` + `/healthz` (`/oregon-audits/mcp` -> `/oregon-audits/mcp/healthz`), for orchestrator
+probes. It replaces the per-corpus shell chain of `python3 -c` checks with one GET and applies
+the same rules (implemented in `corpus_toolkit/mcp/health.py`, whose header has the table):
+
+| check | fails when | applies to |
+|---|---|---|
+| FTS | `count(*) from docs` < `MIN_DOCS` (env; unset = 1, non-integer = failure), or `fts.db` missing/unreadable | built-in file backend (no `plugins.retrieval_module`) |
+| embeddings | `meta.json` or `vectors.i8.npy` missing under `artifact_dir()` (honours `CORPUS_SEMANTIC_DIR`), or `n_chunks` <= 0 | corpora declaring `plugins.semantic_search_module` |
+| encoder | `CORPUS_SEMANTIC_ENCODER_URL` `/info` answers with a different `model` or `dim` than `meta.json`, or with something that is not JSON. **Unreachable is not a failure.** | same |
+
+200 when every applicable check passes, 503 otherwise, with a JSON body either way:
+
+```json
+{"ok": true, "deep": true, "fts_docs": 83750, "fts_min_docs": 50000, "head": "<sha>",
+ "semantic": "on", "embeddings": {"n_chunks": 211102, "model": "BAAI/bge-m3", "dim": 1024},
+ "encoder": {"reachable": true, "model_match": true}, "failures": []}
+```
+
+`head` is the commit the FTS index was built at, read from the index (no git subprocess).
+`?deep=0` answers `{"ok": true, "deep": false}` without reading anything: a liveness check.
+The route sits outside the SDK's Host/Origin allow-list, so a probe that arrives with the
+pod IP as `Host` is answered instead of 421'd.
+
 ## Versioning
 
 Contract version is declared in corpus.yml and reported by

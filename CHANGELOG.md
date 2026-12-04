@@ -2,6 +2,22 @@
 
 Release notes for `corpus-toolkit`, the shared platform every OregonAI corpus pins.
 
+## Unreleased
+
+### Added — `GET <path>/healthz` on `corpus-mcp-serve --http` (corpus-toolkit#228)
+
+Each corpus's healthcheck was a chain of five or six `python3 -c` processes (MCP probe, FTS
+count, embeddings artifact, encoder `/info`, model/dim comparison importing numpy), copied into
+every deployment. The server now answers the same rules itself at `--path` + `/healthz`
+(`/oregon-audits/mcp/healthz`): 200 or 503 with a JSON body naming `fts_docs`, `fts_min_docs`,
+`head`, `embeddings`, `encoder`, `semantic` and the `failures`. The floor is `MIN_DOCS` from the
+environment (unset means 1; a value that is not an integer fails rather than defaulting). An
+unreachable encoder is still not a failure; a reachable one with a different model or dim still
+is. `?deep=0` is a liveness answer that reads nothing. The embeddings and encoder checks apply
+to corpora declaring `plugins.semantic_search_module`, the FTS check to the file backend.
+Additive: a probe moves to it when a deployment switches, nothing changes until then. Rules
+table in `docs/mcp-interface-contract.md` and `corpus_toolkit/mcp/health.py`.
+
 ## v1.38.0 — 2026-11-19
 
 ### Changed — the corpora manifest lists `states-career-technical-education`
