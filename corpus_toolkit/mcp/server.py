@@ -9,6 +9,9 @@ Oregon-specific tool, wording, or citation logic here).
   corpus-mcp-serve --config _meta/corpus.yml --http --host 0.0.0.0 --port 8080
   corpus-mcp-serve --config _meta/corpus.yml --http --public-hostname mcp.example.com
 
+With --http, GET <path>/healthz answers 200/503 for orchestrator probes (MIN_DOCS, the
+corpus's document floor, must be set in the environment); see corpus_toolkit/mcp/health.py.
+
 Requires the `mcp` SDK: `pip install corpus-toolkit[mcp]`. The query engine
 itself (framework.py) is stdlib-only and can be exercised without it.
 
@@ -22,7 +25,7 @@ import argparse
 
 import sys
 
-from corpus_toolkit.mcp import sdk
+from corpus_toolkit.mcp import health, sdk
 
 from corpus_toolkit import config as config_mod
 from corpus_toolkit.mcp.framework import CorpusFramework
@@ -525,10 +528,15 @@ def main():
         # — which is the entire reason http_kwargs is passed around as one dict. Serving
         # `app` directly removes that divergence instead of guarding against it, and it is
         # the only way to wrap middleware at all: the SDK exposes no hook (#37).
+        # THE PROBE ENDPOINT (corpus-toolkit#228): the compose healthcheck chain's rules,
+        # answered in-process. Added AFTER the mount check so that check still sees only
+        # what the SDK built, and BEFORE the CORS wrap so it is a route on the app served.
+        healthz = health.mount(app, config, args.path)
         served = app
         if args.allowed_origin:
             served = sdk.with_cors(app, args.allowed_origin)
-        print(f"[corpus-mcp] {config.id}: serving streamable-http at {args.path} "
+        print(f"[corpus-mcp] {config.id}: serving streamable-http at {args.path}, "
+              f"health at {healthz} "
               f"(allowed hosts: {', '.join(_hosts) or 'defaults'}; "
               f"cors: {', '.join(args.allowed_origin) or 'off'})",
               file=sys.stderr, flush=True)

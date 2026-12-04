@@ -44,6 +44,82 @@ went red as a "systemic fetch failure". The detector had no interval, no 429 han
   outside `main` is paced with the defaults and can raise `pacing.RateLimited` (a plain `Exception`,
   not an `httpx.HTTPError`).
 
+### Added — `CORPUS_EMBEDDINGS_DIR`, so the embeddings mount hides no tracked file (corpus-toolkit#227)
+
+Deployments mounted the embeddings artifact over `<repo>/_meta/embeddings`, which hides the files a
+corpus tracks there (`projection.2d.json`). The FTS cache key includes `git status --porcelain`, so
+the serving container never matched the image it was built from, and threw away the baked
+`fts.db` to rebuild it on every start (about 13 minutes on executive-regulatory-frameworks, not
+Ready throughout). `CORPUS_EMBEDDINGS_DIR` lets the artifact live outside the repo tree.
+
+- **Reader**: `semantic.search.artifact_dir()` checks `CORPUS_EMBEDDINGS_DIR`, then
+  `CORPUS_SEMANTIC_DIR` (unchanged, including taking a relative value as given), then
+  `<root>/_meta/embeddings`. Both set and resolving to different directories: the new one wins
+  and stderr names both resolved paths, once. A relative `CORPUS_EMBEDDINGS_DIR` resolves
+  against the corpus root (the cwd from the config-less shims). New helper
+  `semantic.search.env_embeddings_dir(root)`.
+- **Builder**: unchanged. `corpus-build-semantic-index` and `--check` use `--out`, else
+  `_meta/embeddings`, and read neither variable, so a build job that inherits the serving env
+  does not write to the serving mount. A note on stderr says so when `CORPUS_EMBEDDINGS_DIR` is
+  set and points elsewhere.
+- **Rollout**: set `CORPUS_SEMANTIC_DIR` to the same absolute path as well, until no corpus can
+  run an older toolkit. Older readers know only that name and would otherwise serve
+  keyword-only, silently. See MIGRATION.md.
+- **`selftest()`** checks the new precedence and now restores both variables instead of
+  clearing `CORPUS_SEMANTIC_DIR`.
+- Additive; with neither variable set nothing moves. The FTS cache key is unchanged.
+
+### Fixed — semantic search recovers when the encoder starts after the corpus (corpus-toolkit#226)
+
+A corpus whose first semantic load failed (the shared encoder not up yet, the artifact not
+mounted yet) cached that failure for the life of the process and served keyword-only until
+restarted, with nothing in the logs or in `corpus_overview` saying so. Found when a fresh
+Kubernetes deployment started the corpora before the encoder.
+
+- **Retried, when retrying can help**: a transient failure (encoder unreachable, artifact
+  not mounted yet) is retried by the first query after `CORPUS_SEMANTIC_RETRY_SECONDS`
+  (default 30), doubling per consecutive failure up to 300 s. A deterministic one
+  (`vectors/chunks length mismatch`, a dim or model-id mismatch, a missing library) is not
+  retried, so a stale artifact still costs one failed load, as before. The vectors are kept
+  once they load, so a retry is one `/info` and one one-text `/encode`, both on
+  `CORPUS_SEMANTIC_PROBE_TIMEOUT` (default 5 s). While one request retries, concurrent
+  requests serve keyword-only instead of waiting on it. A search whose encode fails is
+  served from the keyword ranking in every mode (it used to raise); three consecutive
+  failed searches drop the encoder until it is re-probed. The search layer learns of the
+  failure from the module's optional `last_query_failed()`, not by asking `available()`
+  again.
+- **Logged**: one `WARNING` per outage on the `corpus_toolkit.semantic` logger, `INFO` on
+  recovery.
+- **Reported**: `corpus_overview` gains `semantic: {available, reason, encoder_model}`
+  (plus `retrying` and `artifact_model` while unavailable). It reports cached state and
+  never loads the artifact or probes the encoder, so the overview stays cheap; before the
+  first search it says `not loaded yet`. Additive; the contract stays v1, but parity
+  tooling that diffs `corpus_overview` across builds sees the new key.
+
+### Added — `GET <path>/healthz` on `corpus-mcp-serve --http` (corpus-toolkit#228)
+
+Each corpus's healthcheck was a chain of five or six `python3 -c` processes (MCP probe, FTS
+count, embeddings artifact, encoder `/info`, model/dim comparison importing numpy), copied into
+every deployment. The server now answers the same rules itself at `--path` + `/healthz`
+(`/oregon-audits/mcp/healthz`): 200 or 503 with a JSON body naming `fts_docs`, `fts_min_docs`,
+`head`, `embeddings`, `encoder`, `semantic` and the `failures`. The floor is `MIN_DOCS` from the
+environment. No deployment sets it today (each chain hard-codes its floor inline, e.g.
+`n >= 200`), so switching a probe to this route means adding `MIN_DOCS` with that number; on
+the file backend an unset or non-integer `MIN_DOCS` is a failure, never a default. An
+unreachable encoder is still not a failure; a reachable one with a different model or dim still
+is. `?deep=0` is a liveness answer that reads nothing and needs no threadpool worker. The
+route is reachable through any tunnel that forwards `<prefix>/mcp...` as soon as this version
+runs, so the deep check is refused (403) to requests carrying a forwarding header
+(`X-Forwarded-For`, `Cf-Connecting-Ip`, ...): no sqlite or encoder work and no container
+paths for callers from outside the pod network. The embeddings and encoder checks apply
+to corpora declaring `plugins.semantic_search_module`, the FTS check to the file backend.
+Probes move to it when a deployment switches. **Rollback coupling:** the route exists only
+in images built on this version or later. Switch a deployment's probes (and add `MIN_DOCS`)
+only after its toolkit pin is at or above this version everywhere it can be promoted, and
+before rolling its image back below this version, revert the probes to the old chain first;
+otherwise every startup/readiness probe 404s and the rollback takes the corpus offline. Rules
+table in `docs/mcp-interface-contract.md` and `corpus_toolkit/mcp/health.py`.
+
 ## v1.38.0 — 2026-11-19
 
 ### Changed — the corpora manifest lists `states-career-technical-education`

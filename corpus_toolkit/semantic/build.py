@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 import time
@@ -164,6 +165,15 @@ def _paths_and_dir(config_path: str, out: str | None = None):
     to the same path would overwrite it, and the topic map's staleness check keys on a
     fingerprint that would still match, so the damage would not surface until someone looked
     at the map.
+
+    Precedence: `--out`, then `_meta/embeddings`. NEITHER serving variable is read here,
+    not `CORPUS_SEMANTIC_DIR` and not `CORPUS_EMBEDDINGS_DIR` (corpus-toolkit#227). Both
+    tell the READER where a mounted artifact is, and the natural way to set them is in the
+    image or a shared pod env. A build job or a CI `--check` that inherited that env would
+    then write to (or check) the serving mount, which is read-only or ephemeral, while the
+    publish step still read the stale `_meta/embeddings`. So a build goes where `--out`
+    says or to the default, whatever the environment; a set `CORPUS_EMBEDDINGS_DIR` that
+    points elsewhere is only reported, so the operator can see the two differ.
     """
     cfg = config_mod.load(config_path)
     body_headings = None
@@ -175,6 +185,13 @@ def _paths_and_dir(config_path: str, out: str | None = None):
     d = Path(out) if out else cfg.root / "_meta" / "embeddings"
     if not d.is_absolute():
         d = cfg.root / d
+    env = os.environ.get("CORPUS_EMBEDDINGS_DIR")
+    if env:
+        served = Path(env) if Path(env).is_absolute() else cfg.root / env
+        if os.path.abspath(served) != os.path.abspath(d):
+            print(f"note: CORPUS_EMBEDDINGS_DIR={env} is a serve-time setting and is not "
+                  f"used by the builder; using {d}. Pass --out to build elsewhere.",
+                  file=sys.stderr)
     return cfg, list(content_files(cfg)), d, body_headings
 
 
@@ -271,8 +288,9 @@ def main() -> int:
     ap.add_argument("--dim", type=int, default=384, help="hashing backend only")
     ap.add_argument("--limit", type=int)
     ap.add_argument("--check", action="store_true")
-    ap.add_argument("--out", help="artifact directory (default _meta/embeddings); use when "
-                                  "that path already holds a different artifact")
+    ap.add_argument("--out", help="artifact directory (default _meta/embeddings; the "
+                                  "serve-time CORPUS_EMBEDDINGS_DIR is not read); use "
+                                  "when that path already holds a different artifact")
     a = ap.parse_args()
     if a.check:
         return check(a.config, a.out)
