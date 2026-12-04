@@ -2,6 +2,21 @@
 
 Release notes for `corpus-toolkit`, the shared platform every OregonAI corpus pins.
 
+## Unreleased
+
+### Fixed — `publish-index` uploads and deploys in two jobs, so the deploy stops missing its artifact
+
+`actions/deploy-pages` lists the run's artifacts once and does not retry. As a step of the
+same job as `upload-pages-artifact` it sometimes looked a fraction of a second after the upload
+finished, got `Found 0 artifact(s)` and failed with "No artifacts named "github-pages" were
+found for this workflow run" (actions/deploy-pages#458). states-government-it's weekly publish
+failed that way on 2026-11-23 and 2026-11-30 with nothing changed on its side (#225,
+states-government-it#70). The reusable workflow now has a `build` job (through the upload,
+`contents: read`) and a `publish` job that `needs: build` and carries the `github-pages`
+environment, the `pages` concurrency group and `pages: write` / `id-token: write`. Callers
+change nothing: they already grant all three permissions. A corpus with its own inline
+`pages.yml` that uploads and deploys in one job has the same weakness and needs the same split.
+
 ## v1.38.0 — 2026-11-19
 
 ### Changed — the corpora manifest lists `states-career-technical-education`

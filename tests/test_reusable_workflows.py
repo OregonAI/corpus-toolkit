@@ -202,3 +202,26 @@ def test_the_drift_workflow_takes_an_optional_limit_input_and_passes_it_through(
         out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True,
                              env={**os.environ, "GROUPS": groups, "LIMIT": limit}).stdout.strip()
         assert out == want
+
+
+def test_publish_index_uploads_and_deploys_in_separate_jobs():
+    """#225: `deploy-pages` lists the run's artifacts once and does not retry. In the same job
+    as the upload it sometimes looked before the artifact was visible ("No artifacts named
+    github-pages", actions/deploy-pages#458). The deploy must be its own job, after the upload."""
+    jobs = _load("publish-index")["jobs"]
+
+    def uses(job, action):
+        return any(str(s.get("uses", "")).startswith(action) for s in job.get("steps", []))
+
+    uploaders = [n for n, j in jobs.items() if uses(j, "actions/upload-pages-artifact")]
+    deployers = [n for n, j in jobs.items() if uses(j, "actions/deploy-pages")]
+    assert len(uploaders) == 1 and len(deployers) == 1
+    assert uploaders != deployers, "upload and deploy must not share a job"
+    deploy = jobs[deployers[0]]
+    needs = deploy.get("needs")
+    assert uploaders[0] in ([needs] if isinstance(needs, str) else needs or [])
+    # The Pages environment and its write permissions belong to the deploy job only.
+    assert deploy["environment"]["name"] == "github-pages"
+    assert deploy["permissions"] == {"pages": "write", "id-token": "write"}
+    assert jobs[uploaders[0]]["permissions"] == {"contents": "read"}
+    assert "environment" not in jobs[uploaders[0]]
