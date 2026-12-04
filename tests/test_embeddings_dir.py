@@ -309,9 +309,18 @@ def test_mounting_over_the_tracked_path_is_what_invalidated_the_baked_index(corp
 
 
 def test_embeddings_outside_the_tree_reuse_the_baked_index(corpus, tmp_path, monkeypatch):
-    """The issue's "done when": with the artifact at CORPUS_EMBEDDINGS_DIR, `git status` at
-    runtime equals build time and the server serves from the baked fts.db — its mtime is
-    the build's — while semantic search loads the mounted artifact."""
+    """The issue's "done when", in two parts that prove different things.
+
+    1. Cache reuse. With the artifact outside the tree, `git status` at runtime equals
+       build time and the server serves from the baked fts.db (mtime unchanged). This part
+       is a property of WHERE the artifact lives, not of toolkit code: it passes on the
+       pre-fix toolkit too, as long as nothing is mounted over `_meta/embeddings`. It is
+       measured here against `test_mounting_over_the_tracked_path_...`, which shows the
+       old mount location breaking it.
+    2. What the fix adds. Mounting outside the tree used to cost semantic search, because
+       the reader looked only in `_meta/embeddings` (or CORPUS_SEMANTIC_DIR). Without the
+       variable the same tree serves no semantic search; with it the reader loads the
+       out-of-tree artifact. That contrast fails on the pre-fix code."""
     build_state, baked_mtime = _bake(corpus)
 
     ext = tmp_path / "mnt" / "embeddings"                # the out-of-tree mount
@@ -336,3 +345,10 @@ def test_embeddings_outside_the_tree_reuse_the_baked_index(corpus, tmp_path, mon
     sem = f._semantic
     assert sem._dir == ext
     assert sem.available(), "semantic search did not load the artifact from the mount"
+
+    # The contrast: the in-tree directory holds only the tracked file, so without the
+    # variable there is nothing to load. This is what the out-of-tree mount cost before.
+    assert sorted(p.name for p in (corpus / "_meta" / "embeddings").iterdir()) == [
+        "projection.2d.json"]
+    monkeypatch.delenv(ENV)
+    assert not _framework(corpus)._semantic.available()
