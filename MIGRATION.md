@@ -1376,3 +1376,33 @@ change.
 
 `docx_blocks(raw)` is new: use it to cut a document on headings. The default text does not
 mark headings.
+
+### Unreleased — `CORPUS_EMBEDDINGS_DIR`: mount the embeddings outside the repo so the baked FTS index is reused (corpus-toolkit#227)
+
+Nothing is required: with neither variable set, both halves use `_meta/embeddings` as
+before, and a deployment that sets `CORPUS_SEMANTIC_DIR` keeps resolving exactly as it did.
+
+**Why you may want it.** The FTS cache is keyed on `HEAD` plus a hash of `git status
+--porcelain`. A deployment that mounts the embeddings artifact over `<repo>/_meta/embeddings`
+hides any file the corpus tracks there (e.g. `projection.2d.json`), git reports it deleted, and
+the key no longer matches the one the image was built with. The server then discards the baked
+`fts.db` and rebuilds it on every fresh start, and is not Ready until it finishes (about 13
+minutes on the largest corpus).
+
+To stop that, mount the artifact at a path outside the repo tree and point the new variable at
+it:
+
+```yaml
+environment:
+  CORPUS_EMBEDDINGS_DIR: /embeddings     # volume mounted read-only at /embeddings
+```
+
+- **The reader** (`corpus_toolkit.semantic.search`) checks `CORPUS_EMBEDDINGS_DIR` first, then
+  `CORPUS_SEMANTIC_DIR`, then `<root>/_meta/embeddings`. If both variables are set to different
+  paths, `CORPUS_EMBEDDINGS_DIR` wins and a line on stderr says so; unset the old one.
+- **The builder** (`corpus-build-semantic-index`) writes to `--out`, else
+  `CORPUS_EMBEDDINGS_DIR`, else `_meta/embeddings`, so one setting can tell both halves where
+  the artifact lives. A relative value resolves against the corpus root, as `--out` does. The
+  builder does **not** read `CORPUS_SEMANTIC_DIR`, which stays a serve-time setting only.
+- Verify it after a deploy: `index_status()` on the file backend should return `(True,
+  "current")` on a fresh container, and `fts.db`'s mtime should be the image build time.

@@ -2,6 +2,27 @@
 
 Release notes for `corpus-toolkit`, the shared platform every OregonAI corpus pins.
 
+## Unreleased
+
+### Added — `CORPUS_EMBEDDINGS_DIR`, so the embeddings mount hides no tracked file (corpus-toolkit#227)
+
+Deployments mounted the embeddings artifact over `<repo>/_meta/embeddings`, which hides the files a
+corpus tracks there (`projection.2d.json`). The FTS cache key includes `git status --porcelain`, so
+the serving container never matched the image it was built from, and threw away the baked
+`fts.db` to rebuild it on every start (about 13 minutes on executive-regulatory-frameworks, not
+Ready throughout). `CORPUS_EMBEDDINGS_DIR` lets the artifact live outside the repo tree.
+
+- **Reader**: `semantic.search.artifact_dir()` checks `CORPUS_EMBEDDINGS_DIR`, then
+  `CORPUS_SEMANTIC_DIR` (unchanged, including taking a relative value as given), then
+  `<root>/_meta/embeddings`. Both set to different paths: the new one wins and stderr says so.
+  A relative `CORPUS_EMBEDDINGS_DIR` resolves against the corpus root. New helper
+  `semantic.search.env_embeddings_dir(root)`.
+- **Builder**: `corpus-build-semantic-index` writes to `--out`, else `CORPUS_EMBEDDINGS_DIR`, else
+  `_meta/embeddings`. It does not read `CORPUS_SEMANTIC_DIR`.
+- **`selftest()`** checks the new precedence and now restores both variables instead of
+  clearing `CORPUS_SEMANTIC_DIR`.
+- Additive; with neither variable set nothing moves. The FTS cache key is unchanged.
+
 ## v1.38.0 — 2026-11-19
 
 ### Changed — the corpora manifest lists `states-career-technical-education`

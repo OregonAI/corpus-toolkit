@@ -44,6 +44,19 @@ check is a length comparison at load, so a partially-written pair is not detecta
 **It is built, not committed.** Mount it at runtime. A corpus that commits it gains a large
 binary that goes stale silently against its own content.
 
+**Mount it outside the repo tree** and set `CORPUS_EMBEDDINGS_DIR` to the mount point
+(corpus-toolkit#227). Mounting over `_meta/embeddings` hides any file the corpus tracks
+there (`projection.2d.json`); git then reports it deleted, the FTS cache key (`HEAD` +
+`git status --porcelain`) stops matching the image's, and the baked `fts.db` is rebuilt
+on every start.
+
+| who | where it looks, in order |
+|---|---|
+| reader (`semantic.search`) | `CORPUS_EMBEDDINGS_DIR`, `CORPUS_SEMANTIC_DIR` (older, reader-only), `<root>/_meta/embeddings` |
+| builder (`corpus-build-semantic-index`) | `--out`, `CORPUS_EMBEDDINGS_DIR`, `<root>/_meta/embeddings` |
+
+A relative `CORPUS_EMBEDDINGS_DIR` resolves against the corpus root in both.
+
 ## Three sharp edges
 
 ### 1. Failure is silent by design

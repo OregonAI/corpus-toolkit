@@ -85,6 +85,7 @@ def framework(cfg_path: Path) -> CorpusFramework:
 def test_artifact_dir_resolves_against_the_corpus_root(monkeypatch):
     """The path the BUILDER already writes to. The reader used to guess."""
     monkeypatch.delenv("CORPUS_SEMANTIC_DIR", raising=False)
+    monkeypatch.delenv("CORPUS_EMBEDDINGS_DIR", raising=False)
 
     class Cfg:
         root = Path("/srv/oregon-audits")
@@ -97,6 +98,7 @@ def test_artifact_dir_without_a_config_keeps_the_cwd_default(monkeypatch):
     with the repo root as its cwd. Changing that default would be the behaviour change
     this fix exists to avoid."""
     monkeypatch.delenv("CORPUS_SEMANTIC_DIR", raising=False)
+    monkeypatch.delenv("CORPUS_EMBEDDINGS_DIR", raising=False)
 
     assert search_mod.artifact_dir() == Path.cwd() / "_meta" / "embeddings"
 
@@ -104,6 +106,7 @@ def test_artifact_dir_without_a_config_keeps_the_cwd_default(monkeypatch):
 def test_env_override_wins_over_the_corpus_root(monkeypatch):
     """An operator's explicit mount is the most specific answer available, so it must
     still beat the config — otherwise this fix silently relocates a mounted volume."""
+    monkeypatch.delenv("CORPUS_EMBEDDINGS_DIR", raising=False)
     monkeypatch.setenv("CORPUS_SEMANTIC_DIR", "/mnt/vectors")
 
     class Cfg:

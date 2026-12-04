@@ -53,14 +53,55 @@ from pathlib import Path
 from .embedders import make_embedder
 
 
+# The operator's answer to "where is the artifact", in precedence order. The first is the
+# name both halves read (corpus-toolkit#227); the second is the reader-only name it
+# supersedes, still honoured so that no deployment setting it changes behaviour.
+EMBEDDINGS_DIR_ENV = "CORPUS_EMBEDDINGS_DIR"
+LEGACY_SEMANTIC_DIR_ENV = "CORPUS_SEMANTIC_DIR"
+
+
+def env_embeddings_dir(root=None) -> Path | None:
+    """The artifact directory an operator set in the environment, or None.
+
+    `CORPUS_EMBEDDINGS_DIR` is read by the builder too (`semantic/build.py`), so a relative
+    value resolves against the corpus root when there is one, exactly as `--out` does, and
+    the two halves cannot disagree about it. `CORPUS_SEMANTIC_DIR` keeps its historical
+    reading (taken as given, relative to the cwd) because a deployment that sets it must
+    not move.
+
+    WHY THE NEW NAME EXISTS (corpus-toolkit#227). Deployments mounted the artifact over
+    `<repo>/_meta/embeddings`, which hides the files a corpus TRACKS there (e.g.
+    `projection.2d.json`). The FTS cache is keyed on `git status --porcelain`, so the
+    serving container never matched the state the image was built in, and threw away its
+    baked `fts.db` to rebuild it on every start (~13 minutes on the largest corpus).
+    Mounting at a path outside the repo tree and pointing this variable at it leaves the
+    working tree exactly as it was built.
+    """
+    env = os.environ.get(EMBEDDINGS_DIR_ENV)
+    legacy = os.environ.get(LEGACY_SEMANTIC_DIR_ENV)
+    if env:
+        p = Path(env)
+        if not p.is_absolute() and root is not None:
+            p = Path(root) / p
+        if legacy and Path(legacy) != p:
+            print(f"[semantic] {EMBEDDINGS_DIR_ENV}={env} and {LEGACY_SEMANTIC_DIR_ENV}="
+                  f"{legacy} disagree; using {EMBEDDINGS_DIR_ENV}. Unset "
+                  f"{LEGACY_SEMANTIC_DIR_ENV}.", file=sys.stderr)
+        return p
+    if legacy:
+        return Path(legacy)
+    return None
+
+
 def artifact_dir(config=None) -> Path:
     """Where this corpus's vectors live.
 
     Precedence, and the order is deliberate:
 
-      1. `CORPUS_SEMANTIC_DIR` — an operator's explicit answer, e.g. a volume mounted
-         somewhere other than the repo. It wins over everything so that no existing
-         deployment changes behaviour.
+      1. `CORPUS_EMBEDDINGS_DIR`, then the older `CORPUS_SEMANTIC_DIR` — an operator's
+         explicit answer, e.g. a volume mounted OUTSIDE the repo tree so that it hides no
+         tracked file (corpus-toolkit#227; see `env_embeddings_dir`). It wins over
+         everything so that no existing deployment changes behaviour.
       2. `config.root/_meta/embeddings` — the same path `semantic/build.py` writes to.
          This is the one that was missing: the reader used to guess where the writer had
          already been told to go.
@@ -69,14 +110,14 @@ def artifact_dir(config=None) -> Path:
          only by the module-level shims, which have no config to consult.
 
     Note that a corpus building with `--out` (oregon-legislature keeps a different
-    artifact at the default path) still has to set `CORPUS_SEMANTIC_DIR` at serve time —
-    the builder's flag and the reader's env var are two ways to say one thing, tracked
-    separately.
+    artifact at the default path) still has to tell the reader at serve time. Setting
+    `CORPUS_EMBEDDINGS_DIR` for both instead of `--out` says it once: the builder reads
+    the same variable.
     """
-    env = os.environ.get("CORPUS_SEMANTIC_DIR")
-    if env:
-        return Path(env)
     root = getattr(config, "root", None)
+    env = env_embeddings_dir(root)
+    if env is not None:
+        return env
     if root is not None:
         return Path(root) / "_meta" / "embeddings"
     return Path.cwd() / "_meta" / "embeddings"
@@ -368,20 +409,39 @@ def selftest() -> int:
     class _Cfg:
         root = Path("/srv/some-corpus")
 
-    os.environ.pop("CORPUS_SEMANTIC_DIR", None)
-    if artifact_dir(_Cfg()) != Path("/srv/some-corpus/_meta/embeddings"):
-        fails.append("artifact_dir(config) did not resolve against config.root")
-    if artifact_dir() != Path.cwd() / "_meta" / "embeddings":
-        fails.append("artifact_dir() without a config must keep the historical cwd default")
-    os.environ["CORPUS_SEMANTIC_DIR"] = "/mnt/vectors"
+    # Both operator variables are saved and put back, so a selftest run inside a configured
+    # container neither fails on the operator's setting nor leaves it cleared.
+    saved = {k: os.environ.pop(k, None)
+             for k in (EMBEDDINGS_DIR_ENV, LEGACY_SEMANTIC_DIR_ENV)}
     try:
+        if artifact_dir(_Cfg()) != Path("/srv/some-corpus/_meta/embeddings"):
+            fails.append("artifact_dir(config) did not resolve against config.root")
+        if artifact_dir() != Path.cwd() / "_meta" / "embeddings":
+            fails.append("artifact_dir() without a config must keep the historical cwd "
+                         "default")
+        os.environ[LEGACY_SEMANTIC_DIR_ENV] = "/mnt/vectors"
         if artifact_dir(_Cfg()) != Path("/mnt/vectors"):
             fails.append("CORPUS_SEMANTIC_DIR must win over the config — an operator's "
                          "explicit mount is the most specific answer")
+        # 6. CORPUS_EMBEDDINGS_DIR (corpus-toolkit#227): the out-of-tree mount that keeps
+        #    the baked FTS index valid. It must beat both the config and the older name.
+        os.environ[EMBEDDINGS_DIR_ENV] = "/embeddings"
+        if artifact_dir(_Cfg()) != Path("/embeddings"):
+            fails.append("CORPUS_EMBEDDINGS_DIR must win over CORPUS_SEMANTIC_DIR and the "
+                         "config")
+        os.environ.pop(LEGACY_SEMANTIC_DIR_ENV)
+        os.environ[EMBEDDINGS_DIR_ENV] = "vectors"
+        if artifact_dir(_Cfg()) != Path("/srv/some-corpus/vectors"):
+            fails.append("a relative CORPUS_EMBEDDINGS_DIR must resolve against the corpus "
+                         "root, as the builder resolves it")
     finally:
-        os.environ.pop("CORPUS_SEMANTIC_DIR", None)
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
-    total = 8 + 4 + 3 + 2 + 3
+    total = 8 + 4 + 3 + 2 + 5
     for f in fails:
         print(f"FAIL {f}")
     print(f"semantic search selftest: {total - len(fails)}/{total} passed")

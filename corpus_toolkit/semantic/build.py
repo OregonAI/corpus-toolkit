@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 import time
@@ -164,6 +165,14 @@ def _paths_and_dir(config_path: str, out: str | None = None):
     to the same path would overwrite it, and the topic map's staleness check keys on a
     fingerprint that would still match, so the damage would not surface until someone looked
     at the map.
+
+    Precedence: `--out`, then `CORPUS_EMBEDDINGS_DIR`, then `_meta/embeddings`. The variable
+    is the one the reader (`semantic/search.py`) consults first, so one setting tells both
+    halves where the artifact lives, and a deployment can keep it OUTSIDE the repo tree,
+    where mounting it hides no tracked file and so cannot invalidate the baked FTS index
+    (corpus-toolkit#227). The older `CORPUS_SEMANTIC_DIR` is deliberately NOT read here: it
+    was only ever a serve-time setting, and a build in an environment that happens to carry
+    it must keep writing where it always has.
     """
     cfg = config_mod.load(config_path)
     body_headings = None
@@ -172,7 +181,8 @@ def _paths_and_dir(config_path: str, out: str | None = None):
         bh = plugins.get("semantic_body_headings")
         if isinstance(bh, list) and bh:
             body_headings = bh
-    d = Path(out) if out else cfg.root / "_meta" / "embeddings"
+    env = os.environ.get("CORPUS_EMBEDDINGS_DIR")
+    d = Path(out or env) if (out or env) else cfg.root / "_meta" / "embeddings"
     if not d.is_absolute():
         d = cfg.root / d
     return cfg, list(content_files(cfg)), d, body_headings
@@ -271,8 +281,9 @@ def main() -> int:
     ap.add_argument("--dim", type=int, default=384, help="hashing backend only")
     ap.add_argument("--limit", type=int)
     ap.add_argument("--check", action="store_true")
-    ap.add_argument("--out", help="artifact directory (default _meta/embeddings); use when "
-                                  "that path already holds a different artifact")
+    ap.add_argument("--out", help="artifact directory (default $CORPUS_EMBEDDINGS_DIR, "
+                                  "else _meta/embeddings); use when that path already "
+                                  "holds a different artifact")
     a = ap.parse_args()
     if a.check:
         return check(a.config, a.out)
