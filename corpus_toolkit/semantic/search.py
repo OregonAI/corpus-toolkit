@@ -60,14 +60,20 @@ EMBEDDINGS_DIR_ENV = "CORPUS_EMBEDDINGS_DIR"
 LEGACY_SEMANTIC_DIR_ENV = "CORPUS_SEMANTIC_DIR"
 
 
+# Disagreement warnings already printed, so `artifact_dir()` (called on every load and by
+# every module-level shim) says it once per distinct setting rather than on every call.
+_WARNED: set = set()
+
+
 def env_embeddings_dir(root=None) -> Path | None:
     """The artifact directory an operator set in the environment, or None.
 
-    `CORPUS_EMBEDDINGS_DIR` is read by the builder too (`semantic/build.py`), so a relative
-    value resolves against the corpus root when there is one, exactly as `--out` does, and
-    the two halves cannot disagree about it. `CORPUS_SEMANTIC_DIR` keeps its historical
-    reading (taken as given, relative to the cwd) because a deployment that sets it must
-    not move.
+    A relative `CORPUS_EMBEDDINGS_DIR` resolves against the corpus root when there is one
+    (corpus-toolkit#74: a server started outside the repo root must still find it), and
+    against the cwd when there is none, i.e. from the module-level shims.
+    `CORPUS_SEMANTIC_DIR` keeps its historical reading (taken as given, relative to the cwd)
+    because a deployment that sets it must not move. The two readings of a RELATIVE value
+    therefore differ whenever cwd != root, which is why the docs ask for absolute paths.
 
     WHY THE NEW NAME EXISTS (corpus-toolkit#227). Deployments mounted the artifact over
     `<repo>/_meta/embeddings`, which hides the files a corpus TRACKS there (e.g.
@@ -76,6 +82,12 @@ def env_embeddings_dir(root=None) -> Path | None:
     baked `fts.db` to rebuild it on every start (~13 minutes on the largest corpus).
     Mounting at a path outside the repo tree and pointing this variable at it leaves the
     working tree exactly as it was built.
+
+    KEEP THE OLD NAME SET DURING THE TRANSITION. No toolkit before this one reads
+    `CORPUS_EMBEDDINGS_DIR`. A deployment that sets only the new name and is rolled back
+    to an older pin (or serves a corpus still pinned behind) looks in `_meta/embeddings`,
+    finds no artifact, and silently serves keyword-only. Setting BOTH to the same absolute
+    path is the safe form, and it is silent here: only a real disagreement is reported.
     """
     env = os.environ.get(EMBEDDINGS_DIR_ENV)
     legacy = os.environ.get(LEGACY_SEMANTIC_DIR_ENV)
@@ -83,10 +95,21 @@ def env_embeddings_dir(root=None) -> Path | None:
         p = Path(env)
         if not p.is_absolute() and root is not None:
             p = Path(root) / p
-        if legacy and Path(legacy) != p:
-            print(f"[semantic] {EMBEDDINGS_DIR_ENV}={env} and {LEGACY_SEMANTIC_DIR_ENV}="
-                  f"{legacy} disagree; using {EMBEDDINGS_DIR_ENV}. Unset "
-                  f"{LEGACY_SEMANTIC_DIR_ENV}.", file=sys.stderr)
+        # Compare what each name actually points at, not the strings: the old name is
+        # cwd-relative and the new one root-relative, so equal relative strings can name
+        # two directories, and different strings can name one.
+        if legacy:
+            new_abs = Path(os.path.abspath(p))
+            old_abs = Path(os.path.abspath(legacy))
+            key = (str(new_abs), str(old_abs))
+            if new_abs != old_abs and key not in _WARNED:
+                _WARNED.add(key)
+                print(f"[semantic] {EMBEDDINGS_DIR_ENV} and {LEGACY_SEMANTIC_DIR_ENV} disagree: "
+                      f"{EMBEDDINGS_DIR_ENV}={env} resolves to {new_abs} but "
+                      f"{LEGACY_SEMANTIC_DIR_ENV}={legacy} resolves to {old_abs}; using "
+                      f"{new_abs}. A toolkit older than this one reads only "
+                      f"{LEGACY_SEMANTIC_DIR_ENV}, so a rollback would serve from {old_abs}. "
+                      f"Set both to the same absolute path.", file=sys.stderr)
         return p
     if legacy:
         return Path(legacy)
@@ -433,7 +456,7 @@ def selftest() -> int:
         os.environ[EMBEDDINGS_DIR_ENV] = "vectors"
         if artifact_dir(_Cfg()) != Path("/srv/some-corpus/vectors"):
             fails.append("a relative CORPUS_EMBEDDINGS_DIR must resolve against the corpus "
-                         "root, as the builder resolves it")
+                         "root, not the cwd")
     finally:
         for k, v in saved.items():
             if v is None:

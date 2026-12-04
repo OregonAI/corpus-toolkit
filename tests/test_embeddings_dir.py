@@ -74,6 +74,7 @@ DOCS = [
 def _clean_env(monkeypatch):
     monkeypatch.delenv(ENV, raising=False)
     monkeypatch.delenv(LEGACY, raising=False)
+    monkeypatch.setattr(search_mod, "_WARNED", set())
 
 
 def _git(cwd: Path, *args: str) -> None:
@@ -152,6 +153,67 @@ def test_the_new_variable_wins_over_the_old_one(monkeypatch, capsys):
 
     assert search_mod.artifact_dir() == Path("/embeddings")
     assert "disagree" in capsys.readouterr().err
+
+
+def test_both_set_to_the_same_absolute_path_is_silent(monkeypatch, capsys, tmp_path):
+    """The rollback-safe transition form: both names, one absolute path. An older toolkit
+    reads the old name and finds the same artifact, so there is nothing to warn about."""
+    monkeypatch.setenv(ENV, str(tmp_path / "embeddings"))
+    monkeypatch.setenv(LEGACY, str(tmp_path / "embeddings"))
+
+    class Cfg:
+        root = tmp_path / "repo"
+
+    assert search_mod.artifact_dir(Cfg()) == tmp_path / "embeddings"
+    assert capsys.readouterr().err == ""
+
+
+def test_equal_relative_values_that_name_two_places_are_reported(monkeypatch, capsys,
+                                                                  tmp_path):
+    """Equal STRINGS are not equal paths: the new name is root-relative and the old one
+    cwd-relative. The warning names both resolved directories, so the operator can see why
+    they disagree, and it is printed once, not on every call."""
+    root, cwd = tmp_path / "repo", tmp_path / "elsewhere"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    monkeypatch.setenv(ENV, "vectors")
+    monkeypatch.setenv(LEGACY, "vectors")
+
+    class Cfg:
+        pass
+    Cfg.root = root
+
+    assert search_mod.artifact_dir(Cfg()) == root / "vectors"
+    err = capsys.readouterr().err
+    assert str(root / "vectors") in err and str(cwd / "vectors") in err
+    assert "Unset" not in err
+
+    search_mod.artifact_dir(Cfg())
+    assert capsys.readouterr().err == "", "the same disagreement was reported twice"
+
+
+def test_different_strings_naming_one_place_are_not_reported(monkeypatch, capsys,
+                                                             tmp_path):
+    root = tmp_path / "repo"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(ENV, "vectors")              # root-relative: repo/vectors
+    monkeypatch.setenv(LEGACY, "repo/vectors")      # cwd-relative: the same directory
+
+    class Cfg:
+        pass
+    Cfg.root = root
+
+    assert search_mod.artifact_dir(Cfg()) == root / "vectors"
+    assert capsys.readouterr().err == ""
+
+
+def test_without_a_config_a_relative_new_variable_is_cwd_relative(monkeypatch, tmp_path):
+    """The module-level shims have no corpus root, so the only base they have is the cwd.
+    Pinned so the docs can say so rather than claim root-relative everywhere."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(ENV, "vectors")
+
+    assert Path(search_mod.artifact_dir()).resolve() == (tmp_path / "vectors").resolve()
 
 
 def test_the_old_variable_alone_still_works_unchanged(monkeypatch):
