@@ -133,9 +133,9 @@ def artifact_dir(config=None) -> Path:
          only by the module-level shims, which have no config to consult.
 
     Note that a corpus building with `--out` (oregon-legislature keeps a different
-    artifact at the default path) still has to tell the reader at serve time. Setting
-    `CORPUS_EMBEDDINGS_DIR` for both instead of `--out` says it once: the builder reads
-    the same variable.
+    artifact at the default path) still has to tell the reader at serve time. The builder
+    reads neither variable: a setting made for serving must not move where a build job
+    writes or checks (corpus-toolkit#227).
     """
     root = getattr(config, "root", None)
     env = env_embeddings_dir(root)

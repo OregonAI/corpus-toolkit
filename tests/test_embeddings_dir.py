@@ -248,18 +248,25 @@ def test_with_nothing_set_the_default_is_unchanged():
 
 # ------------------------------------------------------------------------ the builder
 
-def test_the_builder_writes_where_the_variable_points(corpus, tmp_path, monkeypatch):
+def test_the_builder_ignores_the_new_serve_time_variable(corpus, tmp_path, monkeypatch,
+                                                       capsys):
+    """CORPUS_EMBEDDINGS_DIR is set for SERVING, typically in the image or a shared pod env.
+    A build job or `--check` that inherits it must not write to or check the serving mount
+    (read-only or ephemeral) while the publish step reads `_meta/embeddings`. It keeps the
+    default, and says that the variable points elsewhere."""
     ext = tmp_path / "mnt" / "embeddings"
     monkeypatch.setenv(ENV, str(ext))
 
     assert build_mod.build(_cfg_path(corpus), backend="hashing", dim=64) == 0
 
-    assert (ext / "meta.json").is_file() and (ext / "vectors.i8.npy").is_file()
-    assert not (corpus / "_meta" / "embeddings" / "meta.json").exists()
+    assert (corpus / "_meta" / "embeddings" / "meta.json").is_file()
+    assert not ext.exists()
+    assert "not used by the builder" in capsys.readouterr().err
     assert build_mod.check(_cfg_path(corpus)) == 0
+    assert "embeddings current" in capsys.readouterr().out
 
 
-def test_out_still_wins_over_the_variable(corpus, tmp_path, monkeypatch):
+def test_out_is_how_a_build_goes_elsewhere(corpus, tmp_path, monkeypatch):
     monkeypatch.setenv(ENV, str(tmp_path / "ignored"))
 
     assert build_mod.build(_cfg_path(corpus), backend="hashing", dim=64,
@@ -308,8 +315,9 @@ def test_embeddings_outside_the_tree_reuse_the_baked_index(corpus, tmp_path, mon
     build_state, baked_mtime = _bake(corpus)
 
     ext = tmp_path / "mnt" / "embeddings"                # the out-of-tree mount
+    assert build_mod.build(_cfg_path(corpus), backend="hashing", dim=64,
+                           out=str(ext)) == 0
     monkeypatch.setenv(ENV, str(ext))
-    assert build_mod.build(_cfg_path(corpus), backend="hashing", dim=64) == 0
 
     # The runtime container: same tree, artifact mounted elsewhere.
     assert repo.repo_state(corpus, ttl_seconds=0) == build_state
