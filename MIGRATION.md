@@ -1389,20 +1389,39 @@ the key no longer matches the one the image was built with. The server then disc
 `fts.db` and rebuilds it on every fresh start, and is not Ready until it finishes (about 13
 minutes on the largest corpus).
 
-To stop that, mount the artifact at a path outside the repo tree and point the new variable at
-it:
+To stop that, mount the artifact at a path outside the repo tree and point **both** variables at
+it, with the same absolute path:
 
 ```yaml
 environment:
   CORPUS_EMBEDDINGS_DIR: /embeddings     # volume mounted read-only at /embeddings
+  CORPUS_SEMANTIC_DIR: /embeddings       # keep until every pinned toolkit reads the new name
 ```
 
+**Keep `CORPUS_SEMANTIC_DIR` set; do not unset it yet.** No toolkit before this release reads
+`CORPUS_EMBEDDINGS_DIR`. If a corpus image is rolled back to an older pin, or the shared deploy
+tooling moves the mount for a corpus still pinned behind, an older reader looks only at
+`CORPUS_SEMANTIC_DIR` and then `_meta/embeddings`. With the artifact moved out of the tree,
+`_meta/embeddings` holds only the tracked files, so semantic search turns itself off. That
+failure is silent: the pod goes Ready and serves keyword-only. Drop `CORPUS_SEMANTIC_DIR` only
+once every corpus is pinned at or past this release and you no longer expect to roll back
+below it.
+
+**Use absolute paths.** A relative `CORPUS_EMBEDDINGS_DIR` resolves against the corpus root
+(against the cwd from the module-level shims, which have no config), but a relative
+`CORPUS_SEMANTIC_DIR` has always resolved against the cwd. The same relative string can
+therefore name two directories, one for this toolkit and one for an older one.
+
 - **The reader** (`corpus_toolkit.semantic.search`) checks `CORPUS_EMBEDDINGS_DIR` first, then
-  `CORPUS_SEMANTIC_DIR`, then `<root>/_meta/embeddings`. If both variables are set to different
-  paths, `CORPUS_EMBEDDINGS_DIR` wins and a line on stderr says so; unset the old one.
-- **The builder** (`corpus-build-semantic-index`) writes to `--out`, else
-  `CORPUS_EMBEDDINGS_DIR`, else `_meta/embeddings`, so one setting can tell both halves where
-  the artifact lives. A relative value resolves against the corpus root, as `--out` does. The
-  builder does **not** read `CORPUS_SEMANTIC_DIR`, which stays a serve-time setting only.
+  `CORPUS_SEMANTIC_DIR`, then `<root>/_meta/embeddings`. Both set to the same directory is
+  silent. If they resolve to different directories, `CORPUS_EMBEDDINGS_DIR` wins and one line on
+  stderr names both resolved paths; make them the same absolute path.
+- **The builder** (`corpus-build-semantic-index`, and its `--check`) reads **neither** variable:
+  it writes to and checks `--out`, else `_meta/embeddings`, as before. Both variables are
+  serve-time settings, typically baked into the image or a shared pod env, and a build job or
+  CI step that inherits them must not write to or check the serving mount. To build straight
+  into a directory outside the tree, pass `--out`. If `CORPUS_EMBEDDINGS_DIR` is set and points
+  elsewhere, the builder prints a note and carries on with its own path.
 - Verify it after a deploy: `index_status()` on the file backend should return `(True,
-  "current")` on a fresh container, and `fts.db`'s mtime should be the image build time.
+  "current")` on a fresh container, and `fts.db`'s mtime should be the image build time. Also
+  check that semantic search is on (`available()`), since its failure is silent.

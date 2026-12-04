@@ -45,17 +45,23 @@ check is a length comparison at load, so a partially-written pair is not detecta
 binary that goes stale silently against its own content.
 
 **Mount it outside the repo tree** and set `CORPUS_EMBEDDINGS_DIR` to the mount point
-(corpus-toolkit#227). Mounting over `_meta/embeddings` hides any file the corpus tracks
+(corpus-toolkit#227). While any corpus may run a toolkit older than the one that added it
+(a rollback, or a pin behind the others), set `CORPUS_SEMANTIC_DIR` to the same absolute
+path too: older readers know only that name, and without it they find no artifact and
+serve keyword-only without saying so. Mounting over `_meta/embeddings` hides any file the corpus tracks
 there (`projection.2d.json`); git then reports it deleted, the FTS cache key (`HEAD` +
 `git status --porcelain`) stops matching the image's, and the baked `fts.db` is rebuilt
 on every start.
 
 | who | where it looks, in order |
 |---|---|
-| reader (`semantic.search`) | `CORPUS_EMBEDDINGS_DIR`, `CORPUS_SEMANTIC_DIR` (older, reader-only), `<root>/_meta/embeddings` |
-| builder (`corpus-build-semantic-index`) | `--out`, `CORPUS_EMBEDDINGS_DIR`, `<root>/_meta/embeddings` |
+| reader (`semantic.search`) | `CORPUS_EMBEDDINGS_DIR`, `CORPUS_SEMANTIC_DIR` (older), `<root>/_meta/embeddings` |
+| builder (`corpus-build-semantic-index`, `--check`) | `--out`, `<root>/_meta/embeddings` (reads neither variable) |
 
-A relative `CORPUS_EMBEDDINGS_DIR` resolves against the corpus root in both.
+Use absolute paths. A relative `CORPUS_EMBEDDINGS_DIR` resolves against the corpus root
+(against the cwd from the module-level shims, which have no config); a relative
+`CORPUS_SEMANTIC_DIR` resolves against the cwd. Both variables are serve-time settings: a
+build job that inherits them still writes to `--out` or `_meta/embeddings`.
 
 ## Three sharp edges
 

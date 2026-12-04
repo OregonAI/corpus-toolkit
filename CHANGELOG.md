@@ -14,11 +14,17 @@ Ready throughout). `CORPUS_EMBEDDINGS_DIR` lets the artifact live outside the re
 
 - **Reader**: `semantic.search.artifact_dir()` checks `CORPUS_EMBEDDINGS_DIR`, then
   `CORPUS_SEMANTIC_DIR` (unchanged, including taking a relative value as given), then
-  `<root>/_meta/embeddings`. Both set to different paths: the new one wins and stderr says so.
-  A relative `CORPUS_EMBEDDINGS_DIR` resolves against the corpus root. New helper
+  `<root>/_meta/embeddings`. Both set and resolving to different directories: the new one wins
+  and stderr names both resolved paths, once. A relative `CORPUS_EMBEDDINGS_DIR` resolves
+  against the corpus root (the cwd from the config-less shims). New helper
   `semantic.search.env_embeddings_dir(root)`.
-- **Builder**: `corpus-build-semantic-index` writes to `--out`, else `CORPUS_EMBEDDINGS_DIR`, else
-  `_meta/embeddings`. It does not read `CORPUS_SEMANTIC_DIR`.
+- **Builder**: unchanged. `corpus-build-semantic-index` and `--check` use `--out`, else
+  `_meta/embeddings`, and read neither variable, so a build job that inherits the serving env
+  does not write to the serving mount. A note on stderr says so when `CORPUS_EMBEDDINGS_DIR` is
+  set and points elsewhere.
+- **Rollout**: set `CORPUS_SEMANTIC_DIR` to the same absolute path as well, until no corpus can
+  run an older toolkit. Older readers know only that name and would otherwise serve
+  keyword-only, silently. See MIGRATION.md.
 - **`selftest()`** checks the new precedence and now restores both variables instead of
   clearing `CORPUS_SEMANTIC_DIR`.
 - Additive; with neither variable set nothing moves. The FTS cache key is unchanged.
