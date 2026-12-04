@@ -812,6 +812,12 @@ class FileBackend:
                 if callable(rank_chunks) else {}
             sem_order = (list(sem_chunks) if sem_chunks
                          else list(self._semantic.rank(query, pool) or []))
+            if not sem_order and not self._semantic_available():
+                # The encoder failed DURING this search (corpus-toolkit#226): the module
+                # said available() a moment ago, then had nothing to rank with. Serve the
+                # keyword ranking exactly as if it had been unavailable up front --
+                # mode="semantic" must not answer [] for words that are in the corpus.
+                use_sem = False
             # The semantic artifact is built without stubs, but one built before a stub was
             # added (or by a custom module) can still name one. Never a passage.
             stubs = {r[0] for r in con.execute(
@@ -830,7 +836,9 @@ class FileBackend:
                             self._has_tags(con, d, tags):
                         keep.append(d)
                 sem_order = keep
-            final = sem_order[:n] if mode == "semantic" else self._rrf([kw_order, sem_order])[:n]
+            final = (kw_order[:n] if not use_sem
+                     else sem_order[:n] if mode == "semantic"
+                     else self._rrf([kw_order, sem_order])[:n])
 
         terms = self._terms(query)
         out = []

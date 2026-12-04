@@ -2,6 +2,24 @@
 
 Release notes for `corpus-toolkit`, the shared platform every OregonAI corpus pins.
 
+## Unreleased
+
+### Fixed — semantic search recovers when the encoder starts after the corpus (corpus-toolkit#226)
+
+A corpus whose first semantic load failed (the shared encoder not up yet, the artifact not
+mounted yet) cached that failure for the life of the process and served keyword-only until
+restarted, with nothing in the logs or in `corpus_overview` saying so. Found when a fresh
+Kubernetes deployment started the corpora before the encoder.
+
+- **Retried**: the first query after `CORPUS_SEMANTIC_RETRY_SECONDS` (default 30) tries
+  again; the vectors are kept once they load, so a retry is one encoder probe. The encoder's
+  `/info` probe uses `CORPUS_SEMANTIC_PROBE_TIMEOUT` (default 5 s). An encoder that fails
+  during a search degrades that search to keyword (it used to raise) and is re-probed.
+- **Logged**: one `WARNING` per outage on the `corpus_toolkit.semantic` logger, `INFO` on
+  recovery.
+- **Reported**: `corpus_overview` gains `semantic: {available, reason, encoder_model}`.
+  Additive; the contract stays v1.
+
 ## v1.38.0 — 2026-11-19
 
 ### Changed — the corpora manifest lists `states-career-technical-education`

@@ -36,21 +36,52 @@ The builder never had this problem — `semantic/build.py` writes to `cfg.root/_
 embeddings` and takes an explicit `--out`. The two halves of one artifact simply disagreed
 about where it lives, and only the reader could be wrong without saying so.
 
-FAILURE IS SILENT BY DESIGN AND THAT IS THE SHARP EDGE. Every load error is swallowed here
-and `available()` returns False, at which point search_corpus serves keyword-only with no
-field in the response saying so. A missing mount looks exactly like working search with
-worse results. The cause is now printed to stderr on first load, but corpora that enable
-this should still assert `available()` in their healthcheck rather than trusting that a
-green container means semantic search is running.
+FAILURE DEGRADES, BUT IS NO LONGER SILENT OR PERMANENT (corpus-toolkit#226). Every load
+error is still swallowed -- `available()` returns False and search_corpus serves keyword-only
+rather than failing -- but three things changed:
+
+  * A failed load is RETRIED. It used to be cached for the life of the process, so a corpus
+    that started before its encoder served keyword-only until someone restarted it, even
+    with the encoder answering. Now the next query after `CORPUS_SEMANTIC_RETRY_SECONDS`
+    (default 30) tries again. Only the failed half is retried: an artifact that loaded is
+    kept, and only the encoder is re-probed.
+  * The fallback is LOGGED, once per outage, as a WARNING on the `corpus_toolkit.semantic`
+    logger, and recovery is logged at INFO.
+  * The state is REPORTED: `status()` -> {available, reason, encoder_model}, which
+    `corpus_overview` returns under `semantic`.
+
+Corpora that enable this should still assert `available()` in their healthcheck rather than
+trusting that a green container means semantic search is running.
 """
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
+import threading
+import time
 from pathlib import Path
 
 from .embedders import make_embedder
+
+log = logging.getLogger("corpus_toolkit.semantic")
+
+# How long a failed load waits before the next query tries again (corpus-toolkit#226).
+RETRY_ENV = "CORPUS_SEMANTIC_RETRY_SECONDS"
+DEFAULT_RETRY_SECONDS = 30.0
+
+
+def retry_seconds() -> float:
+    """The retry interval, from the environment. A value that does not parse, or is
+    negative, falls back to the default rather than disabling retries or raising out of a
+    search."""
+    raw = os.environ.get(RETRY_ENV)
+    try:
+        v = float(raw) if raw not in (None, "") else DEFAULT_RETRY_SECONDS
+    except ValueError:
+        return DEFAULT_RETRY_SECONDS
+    return v if v >= 0 else DEFAULT_RETRY_SECONDS
 
 
 def artifact_dir(config=None) -> Path:
@@ -82,79 +113,88 @@ def artifact_dir(config=None) -> Path:
     return Path.cwd() / "_meta" / "embeddings"
 
 
+def _load_artifact(directory: Path):
+    """The vectors half of an index: (np, vecs, doc_ids, meta, rows). Raises on failure.
+
+    Split from the encoder half (corpus-toolkit#226) so a retry after an encoder outage
+    re-probes the encoder and does not re-read a matrix that already loaded.
+    """
+    # The model backends hit huggingface.co to check the model revision on every load
+    # unless told not to; the serve side only ever uses a model already cached or
+    # mounted locally.
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+    import numpy as np
+    d = Path(directory)
+    meta = json.loads((d / "meta.json").read_text())
+    vecs = np.load(d / "vectors.i8.npy")
+    # Full row metadata, not just doc_id: heading/ordinal/preview were computed at
+    # build time and then discarded by the serve path for a year — rank_chunks()
+    # exists to stop throwing them away (the five biggest federal documents are 92%
+    # of that corpus's chunks and used to collapse to five bare doc ids).
+    rows = [json.loads(line)
+            for line in (d / "chunks.jsonl").read_text(encoding="utf-8").splitlines()
+            if line]
+    doc_ids = [r["doc_id"] for r in rows]
+    if vecs.shape[0] != len(doc_ids):
+        raise ValueError("vectors/chunks length mismatch")
+
+    # CONVERT ONCE, NOT PER QUERY. The artifact is int8 on disk and rank() used to do
+    # `vecs.astype(np.float32) @ q`, rebuilding an 825 MiB float32 copy on EVERY call.
+    # Measured on 211,102 x 1024:
+    #
+    #   astype(f32) @ q per query   277-301 ms
+    #   f32 resident @ q              9.2 ms      <- 30x, +825 MiB RSS
+    #   f16 resident @ q            443.2 ms      SLOWER than doing nothing
+    #   int16 dot                   209.4 ms
+    #
+    # float16 is not a memory/speed tradeoff, it is a loss: numpy has no float16 GEMM
+    # so it upcasts internally, paying the conversion anyway on a layout BLAS likes
+    # less. Recorded because it is the obvious next idea and it is wrong. Blocked
+    # matmul was measured too and does not help -- the cost is memory bandwidth, not
+    # allocation.
+    #
+    # CORPUS_SEMANTIC_LOW_MEMORY=1 keeps int8 resident and pays per query instead.
+    vecs = prepare_vectors(np, vecs)
+    return (np, vecs, doc_ids, meta, rows)
+
+
+def _connect_embedder(meta: dict):
+    """The query-encoder half of an index, checked against the artifact. Raises on
+    failure -- an unreachable encoder service, a model-id mismatch, a dim mismatch."""
+    # The artifact records the model by HUB ID, which sentence-transformers resolves
+    # against the HF cache. In a container the weights are volume-mounted at a path
+    # with no cache and no network, so the hub id would fail to resolve.
+    # CORPUS_SEMANTIC_MODEL_PATH overrides it with a local directory.
+    #
+    # A SUBSTITUTION OF LOCATION ONLY, never of model: query vectors must come from the
+    # same model as the artifact or the scores are meaningless rather than merely
+    # worse. The dim probe below is the backstop.
+    model_ref = meta.get("model")
+    local = os.environ.get("CORPUS_SEMANTIC_MODEL_PATH")
+    if local and meta["backend"] == "sentence-transformers" and Path(local).is_dir():
+        model_ref = local
+    embedder = make_embedder(meta["backend"], meta["dim"], model_ref)
+
+    # A dim mismatch means the query encoder and the vectors disagree, which produces
+    # confident nonsense rather than an error. Fail closed to keyword-only instead.
+    probe = embedder.encode(["dimension probe"])[0]
+    if len(probe) != meta["dim"]:
+        raise ValueError(
+            f"query encoder produces dim {len(probe)} but the artifact is dim "
+            f"{meta['dim']} -- refusing to serve semantic search on mismatched vectors")
+    return embedder
+
+
 def _load_index(directory: Path):
-    """Open one artifact directory, or None if it cannot serve. Never raises."""
+    """Open one artifact directory, or None if it cannot serve. Never raises.
+
+    The one-shot form, kept for callers outside SemanticIndex; the index itself loads the
+    two halves separately so it can retry the one that failed."""
     try:
-        # The model backends hit huggingface.co to check the model revision on every load
-        # unless told not to; the serve side only ever uses a model already cached or
-        # mounted locally.
-        os.environ.setdefault("HF_HUB_OFFLINE", "1")
-        os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
-        import numpy as np
-        d = Path(directory)
-        meta = json.loads((d / "meta.json").read_text())
-        vecs = np.load(d / "vectors.i8.npy")
-        # Full row metadata, not just doc_id: heading/ordinal/preview were computed at
-        # build time and then discarded by the serve path for a year — rank_chunks()
-        # exists to stop throwing them away (the five biggest federal documents are 92%
-        # of that corpus's chunks and used to collapse to five bare doc ids).
-        rows = [json.loads(line)
-                for line in (d / "chunks.jsonl").read_text(encoding="utf-8").splitlines()
-                if line]
-        doc_ids = [r["doc_id"] for r in rows]
-        if vecs.shape[0] != len(doc_ids):
-            raise ValueError("vectors/chunks length mismatch")
-
-        # The artifact records the model by HUB ID, which sentence-transformers resolves
-        # against the HF cache. In a container the weights are volume-mounted at a path
-        # with no cache and no network, so the hub id would fail to resolve.
-        # CORPUS_SEMANTIC_MODEL_PATH overrides it with a local directory.
-        #
-        # A SUBSTITUTION OF LOCATION ONLY, never of model: query vectors must come from the
-        # same model as the artifact or the scores are meaningless rather than merely
-        # worse. The dim probe below is the backstop.
-        model_ref = meta.get("model")
-        local = os.environ.get("CORPUS_SEMANTIC_MODEL_PATH")
-        if local and meta["backend"] == "sentence-transformers" and Path(local).is_dir():
-            model_ref = local
-        embedder = make_embedder(meta["backend"], meta["dim"], model_ref)
-
-        # A dim mismatch means the query encoder and the vectors disagree, which produces
-        # confident nonsense rather than an error. Fail closed to keyword-only instead.
-        probe = embedder.encode(["dimension probe"])[0]
-        if len(probe) != meta["dim"]:
-            raise ValueError(
-                f"query encoder produces dim {len(probe)} but the artifact is dim "
-                f"{meta['dim']} -- refusing to serve semantic search on mismatched vectors")
-
-        # CONVERT ONCE, NOT PER QUERY. The artifact is int8 on disk and rank() used to do
-        # `vecs.astype(np.float32) @ q`, rebuilding an 825 MiB float32 copy on EVERY call.
-        # Measured on 211,102 x 1024:
-        #
-        #   astype(f32) @ q per query   277-301 ms
-        #   f32 resident @ q              9.2 ms      <- 30x, +825 MiB RSS
-        #   f16 resident @ q            443.2 ms      SLOWER than doing nothing
-        #   int16 dot                   209.4 ms
-        #
-        # float16 is not a memory/speed tradeoff, it is a loss: numpy has no float16 GEMM
-        # so it upcasts internally, paying the conversion anyway on a layout BLAS likes
-        # less. Recorded because it is the obvious next idea and it is wrong. Blocked
-        # matmul was measured too and does not help -- the cost is memory bandwidth, not
-        # allocation.
-        #
-        # CORPUS_SEMANTIC_LOW_MEMORY=1 keeps int8 resident and pays per query instead.
-        vecs = prepare_vectors(np, vecs)
-        return (np, vecs, doc_ids, embedder, meta, rows)
+        np, vecs, doc_ids, meta, rows = _load_artifact(directory)
+        return (np, vecs, doc_ids, _connect_embedder(meta), meta, rows)
     except Exception as e:
-        # STILL SWALLOWED -- the caller must degrade to keyword rather than 500 -- but no
-        # longer SILENT. Every distinct cause reports `available() -> False` and the response
-        # says nothing, so a missing mount, an unreachable encoder, a model-id mismatch and a
-        # missing numpy are indistinguishable from outside. Each of those has now cost real
-        # debugging time on this platform; the last was a corpus reporting healthy and serving
-        # keyword-only because numpy was not installed.
-        #
-        # The DIRECTORY is named because the commonest cause is looking in the wrong one,
-        # and the message that omitted it sent people to check the mount instead.
         print(f"semantic search unavailable ({directory}): {type(e).__name__}: {e}",
               file=sys.stderr)
         return None
@@ -175,24 +215,112 @@ def prepare_vectors(np, vecs):
 
 
 class SemanticIndex:
-    """One corpus's vectors, loaded lazily on first query.
+    """One corpus's vectors, loaded lazily on first query, and retried when that fails.
 
     Lazy because construction happens at server startup, where a corpus that has no
     artifact must not pay a load attempt, and because the failure it would report is only
     actionable once someone searches.
+
+    RETRIED, NOT CACHED FOREVER (corpus-toolkit#226). A failed load used to be remembered
+    for the life of the process. In a fresh Kubernetes deployment the corpora started
+    before the shared encoder, and every one of them served keyword-only -- with the
+    encoder up and answering -- until it was restarted. Now a failure is remembered for
+    `retry_seconds()` and the first query after that tries again. The artifact half is kept
+    once it loads, so a retry costs one encoder probe, not a re-read of the matrix. An
+    encoder that fails DURING a search is treated the same way: that search degrades to
+    keyword and the encoder is re-probed after the interval.
+
+    STILL SWALLOWED -- the caller must degrade to keyword rather than 500 -- but not
+    silent: the first failure of an outage is a WARNING naming the directory and the full
+    cause, and `status()` reports it to `corpus_overview`. The reason in `status()` names
+    only the stage and exception type: the full message can carry the encoder's internal
+    URL, which belongs in the server's log, not in a public tool response.
     """
+
+    # Injected so tests can move time forward without sleeping.
+    _clock = staticmethod(time.monotonic)
 
     def __init__(self, directory):
         self._dir = Path(directory)
         self._index = "unset"        # "unset" -> not tried; None -> unavailable; tuple -> loaded
+        self._artifact = None        # (np, vecs, doc_ids, meta, rows) once that half loads
+        self._reason: str | None = None
+        self._retry_at = 0.0
+        self._warned = False
+        self._lock = threading.Lock()
+
+    def _due(self) -> bool:
+        return self._index == "unset" or (
+            self._index is None and self._clock() >= self._retry_at)
 
     def _loaded(self):
-        if self._index == "unset":
-            self._index = _load_index(self._dir)
-        return self._index
+        idx = self._index
+        if isinstance(idx, tuple) or not self._due():
+            return idx if isinstance(idx, tuple) else None
+        with self._lock:
+            if self._due():
+                self._index = self._attempt()
+        idx = self._index
+        return idx if isinstance(idx, tuple) else None
+
+    def _attempt(self):
+        """One load attempt. Returns the index tuple or None; never raises."""
+        stage = "artifact could not be loaded"
+        try:
+            if self._artifact is None:
+                self._artifact = _load_artifact(self._dir)
+            np, vecs, doc_ids, meta, rows = self._artifact
+            stage = "query encoder unavailable"
+            embedder = _connect_embedder(meta)
+        except Exception as e:
+            self._fail(stage, e)
+            return None
+        if self._warned:
+            log.info("semantic search available again (%s): encoder model %s",
+                     self._dir, getattr(embedder, "model", None))
+        self._reason = None
+        self._warned = False
+        return (np, vecs, doc_ids, embedder, meta, rows)
+
+    def _fail(self, stage: str, e: BaseException) -> None:
+        interval = retry_seconds()
+        self._reason = f"{stage} ({type(e).__name__})"
+        self._retry_at = self._clock() + interval
+        if not self._warned:
+            # ONE WARNING PER OUTAGE. A retry every 30 s that logged every time would bury
+            # the one line that says when it started; recovery is logged at INFO and the
+            # next outage warns again.
+            log.warning("semantic search unavailable (%s): %s: %s: %s -- serving "
+                        "keyword-only, retrying every %gs", self._dir, stage,
+                        type(e).__name__, e, interval)
+            self._warned = True
+        else:
+            log.debug("semantic search still unavailable (%s): %s: %s",
+                      self._dir, type(e).__name__, e)
+
+    def _encoder_failed(self, e: BaseException) -> None:
+        """The encoder answered at load and failed mid-search: drop it, keep the vectors."""
+        with self._lock:
+            self._index = None
+            self._fail("query encoder failed during a search", e)
 
     def available(self) -> bool:
         return self._loaded() is not None
+
+    def status(self) -> dict:
+        """What `corpus_overview` reports under `semantic`. Probes when a probe is due, so
+        an agent's first call learns the real state rather than "not tried yet"."""
+        idx = self._loaded()
+        if idx is not None:
+            embedder, meta = idx[3], idx[4]
+            return {"available": True, "reason": None,
+                    "encoder_model": getattr(embedder, "model", None) or meta.get("model")}
+        out = {"available": False, "reason": self._reason or "not loaded",
+               "encoder_model": None,
+               "retry_in_seconds": round(max(0.0, self._retry_at - self._clock()), 1)}
+        if self._artifact is not None:
+            out["artifact_model"] = self._artifact[3].get("model")
+        return out
 
     def rank_chunks(self, query: str, want: int) -> list[dict]:
         """Best chunk per document, WITH the chunk's identity — [{doc_id, ordinal, heading,
@@ -203,7 +331,11 @@ class SemanticIndex:
         if not idx:
             return []
         np, vecs, doc_ids, embedder, _meta, rows = idx
-        scores = self._scores(np, vecs, embedder, query)
+        try:
+            scores = self._scores(np, vecs, embedder, query)
+        except Exception as e:
+            self._encoder_failed(e)
+            return []
         best: dict[str, dict] = {}
         for i in np.argsort(-scores):
             d = doc_ids[i]
@@ -227,7 +359,11 @@ class SemanticIndex:
         if not idx:
             return []
         np, vecs, doc_ids, embedder, _meta, _rows = idx
-        scores = self._scores(np, vecs, embedder, query)
+        try:
+            scores = self._scores(np, vecs, embedder, query)
+        except Exception as e:
+            self._encoder_failed(e)
+            return []
         best: dict[str, float] = {}
         for i in np.argsort(-scores):
             d = doc_ids[i]
@@ -276,6 +412,10 @@ def rank(query: str, want: int) -> list:
 
 def rank_chunks(query: str, want: int) -> list[dict]:
     return _default().rank_chunks(query, want)
+
+
+def status() -> dict:
+    return _default().status()
 
 
 # --------------------------------------------------------------------------- selftest
@@ -339,6 +479,7 @@ def selftest() -> int:
     #    silent degrade into an outage.
     dead = SemanticIndex("/nonexistent")
     dead._index = None
+    dead._retry_at = float("inf")        # failed, and not due a retry within this test
     if dead.rank("anything", 5) != []:
         fails.append("rank() with no index must return [], not results")
     if dead.rank_chunks("anything", 5) != []:
