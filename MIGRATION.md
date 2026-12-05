@@ -1516,7 +1516,7 @@ checks that each full-text line of a verbatim document appears, in order, in the
 catches added or changed lines but not lines deleted from the source. A hash-only corpus has no raw
 files to re-derive from and must re-fetch to measure.
 
-**Also not changed**, tracked in a separate issue: after such a re-fetch `record_snapshot(...).fresh`
+**Also not changed**, tracked in #241: after such a re-fetch `record_snapshot(...).fresh`
 is False because the fetcher already wrote the bytes. ADR-0016 keeps that flag as the one that may
 advance `retrieved`, so a caller that takes `retrieved` from it, or writes a sidecar only when it is
 true, is unaffected by this fix and still sees False.

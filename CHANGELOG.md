@@ -20,7 +20,7 @@ previous bytes, so a committed `.txt` stays. It does not cover a corpus whose ow
 writes the raw file itself and never calls `Fetcher.snapshot`. Both must keep dropping
 `<id>.txt` themselves when their fetch was fresh and the bytes changed.
 
-Not fixed, tracked in a separate issue: after a changed-bytes re-fetch through
+Not fixed, tracked in #241: after a changed-bytes re-fetch through
 `Fetcher.snapshot`, `record_snapshot(...).fresh` is False (the bytes already match the disk), and
 ADR-0016 makes that flag the one that may advance `retrieved`. A caller that takes `retrieved`
 from it does not advance it, and anything keyed on it (for example a sidecar written only when
