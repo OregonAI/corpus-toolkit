@@ -21,37 +21,16 @@ nine) the manifest baseline -- and they disagreed about the parts that matter:
 """
 from __future__ import annotations
 
-import hashlib
 import re
 import time
 from pathlib import Path
 from typing import NamedTuple
 
-from corpus_toolkit.repo import content_hash, hash_snapshot, normalize_ws, parse_frontmatter
+from corpus_toolkit.repo import content_hash, hash_snapshot, parse_frontmatter
 from corpus_toolkit.sources import manifest
 
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
-
-
-def _wrong_kind(given: str, raw: bytes, text: str | None) -> str | None:
-    """Name the other hash `given` is, when it is one a caller is likely to pass by mistake:
-    the plain sha256 of the new bytes, or the `source_sha256` that `hash_snapshot` would give
-    for the text being recorded (same rule: normalized text of 200 characters or more, else
-    the raw bytes). The committed `.txt` is deliberately not a candidate: where a corpus's text
-    is the detector's own extraction its hash IS the right previous value, and nothing could
-    tell the two apart."""
-    plain = hashlib.sha256(raw).hexdigest()
-    if given == plain:
-        return "the plain sha256 of the new bytes"
-
-    def of_text(t: str) -> str:
-        norm = normalize_ws(t)
-        return hashlib.sha256(norm.encode("utf-8")).hexdigest() if len(norm) >= 200 else plain
-
-    if text is not None and given == of_text(text):
-        return "the source_sha256 of the text being recorded"
-    return None
 
 
 class Snapshot(NamedTuple):
@@ -86,9 +65,12 @@ def record_snapshot(config, source_id: str, raw: bytes, fmt: str, text: str | No
     differs; `Fetcher.snapshot` may already have deleted that `.txt` when the bytes differed
     (then `text` rewrites it, and with `text=None` it stays absent). `None` or "" (nothing
     recorded) changes nothing: `fresh` is judged from the disk, exactly as before. Anything
-    that is not 64 lowercase hex digits raises `ValueError` before anything is written, and
-    so does a value that is not `content_hash` but the plain sha256 of the new bytes or the
-    `source_sha256` of the `text` given: those would read as a change when nothing changed.
+    that is not 64 lowercase hex digits raises `ValueError` before anything is written. A
+    well-formed hash is otherwise never refused: the plain sha256 of the bytes and the
+    `source_sha256` of the text are both what a genuine `content_hash` can equal (a raw-hashed
+    format or an extraction under 200 characters; HTML or PDF text that normalises the same),
+    so no check on kind can tell a mistake from a valid value (corpus-toolkit#246). Passing
+    the wrong kind reads as a change; that is the caller's to avoid.
     The `.txt` is written when the raw bytes are fresh or no `.txt` exists yet -- the
     committed text is what `hash_snapshot` reads, deliberately never re-derived on a later
     run whose extractor may differ.
@@ -118,15 +100,6 @@ def record_snapshot(config, source_id: str, raw: bytes, fmt: str, text: str | No
     if previous_content_hash:
         chash = content_hash(raw, fmt, patterns)
         changed = chash != previous_content_hash
-        if changed:
-            kind = _wrong_kind(previous_content_hash, raw, text)
-            if kind:
-                raise ValueError(
-                    f"previous_content_hash is {kind}, not the content_hash. The wanted value "
-                    f"is the manifest's `sha256` / `Snapshot.content_hash` of the bytes held "
-                    f"before this fetch; the kind passed here differs from it for any format "
-                    f"hashed over extracted text, so it would read as a change when nothing "
-                    f"changed.")
         fresh = changed
     if not on_disk:
         raw_path.write_bytes(raw)

@@ -1497,8 +1497,9 @@ the `content_hash` of the bytes you held before this fetch (the `sha256` in your
 exactly when the new bytes' `content_hash` differs, whatever is on disk. A change the detector hash
 ignores (markup, PDF metadata, a `volatile_patterns` token) therefore reads False. A change also drops
 the `.txt` it made stale. It must be that hash. The file's plain sha256 and the `source_sha256` of the
-`text` you pass are different values for a page or PDF, so they raise `ValueError` naming the kind;
-anything not 64 lowercase hex digits raises too. (`content_hash` is `corpus_toolkit.repo.content_hash`.)
+`text` you pass are different values for a page or PDF, but either can equal a genuine `content_hash`,
+so they are NOT refused (v1.40.0 refused them; corpus-toolkit#246): pass the wrong kind and every
+source reads as changed. Anything not 64 lowercase hex digits raises. (`content_hash` is `corpus_toolkit.repo.content_hash`.)
 
 **What happens if you do nothing:** nothing changes. Without the argument `fresh` is judged from the
 disk, as before, and #236's deletion in `Fetcher.snapshot` still applies. That is also the fault: after
@@ -1545,6 +1546,11 @@ the hook. The hook needs no change. On a markup-only change `fresh` is False and
 not rewritten, so the raw file holds the new bytes while the `.txt` stays derived from the old ones. A
 check that re-derives text from raw can then disagree, and `source_sha256` hashes the old text.
 
+**A body written from a fresh extraction.** A corpus that builds the document body from the text it
+extracts on this run must, when `snap.fresh` is False, take the committed `.txt` (it is what
+`source_sha256` hashes) or record again with that text; otherwise the body follows the new extraction
+while the `.txt` and `source_sha256` keep the old, and the two drift apart.
+
 **Limit: a baseline that was moved without an ingest.** The manifest `sha256` is what you held only if
 nothing moved it after the last ingest. `corpus-detect-changes` seeds an empty baseline on every run
 (the reusable workflow opens a `chore/drift` PR for it), and `corpus-detect-changes --record-baseline=refresh` replaces a
@@ -1552,7 +1558,10 @@ recorded one, as the step after adding `volatile_patterns` does. The baseline th
 new bytes, so a real change reads as unchanged, `fresh` is False and the stale `.txt` and old
 `retrieved` stay. A source whose baseline was seeded or refreshed since its last ingest must be
 re-ingested once WITHOUT `previous_content_hash`, and where a raw file is kept with its `.txt` deleted
-first, so the text and the baseline agree again. This is no worse than before the argument existed.
+first, so the text and the baseline agree again. This is no worse than before the argument existed only
+for a corpus that kept its committed text when `fresh` was False. A corpus that used to rewrite the
+text on every ingest now keeps the OLD text for such a source: a real change hidden by a seeded
+baseline reads as unchanged, so the text and `source_sha256` stay stale until that one re-ingest.
 
 **Finding documents whose `retrieved` did not advance in the past.** Where raw files, `.txt` files or
 manifest lines are committed, a git log date for them later than the document's `retrieved` marks a

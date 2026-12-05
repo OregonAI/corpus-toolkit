@@ -428,48 +428,37 @@ def test_fetcher_snapshot_still_unpacks_as_two_values_and_exposes_what_it_replac
     assert cached.previous_content_hash == content_hash(HTML_B, "html")
 
 
-# ----------------------- the wrong kind of hash fails loudly (review of corpus-toolkit#241) -----
+# ----------------------- a valid hash is never refused on its kind (corpus-toolkit#246) -----
 
-def test_the_plain_sha256_of_unchanged_bytes_is_refused_not_read_as_a_change(corpus):
-    import hashlib
-    snapshots.record_snapshot(corpus, "rule-a", HTML_A, "html", OLD_TEXT)
-    with pytest.raises(ValueError, match="plain sha256"):
-        snapshots.record_snapshot(corpus, "rule-a", HTML_A, "html", OLD_TEXT,
-                                  previous_content_hash=hashlib.sha256(HTML_A).hexdigest())
-
-
-def test_the_source_sha256_of_the_text_is_refused_and_named(corpus):
-    # The corpus's text is its own extraction (a heading added), so source_sha256 and the
-    # detector's content_hash are different values here, as they are in a real corpus.
-    text = "Extracted by the corpus. " + OLD_TEXT
-    first = snapshots.record_snapshot(corpus, "rule-a", HTML_A, "html", text)
-    assert first.sha256 != first.content_hash
-    with pytest.raises(ValueError, match="source_sha256") as exc:
-        snapshots.record_snapshot(corpus, "rule-a", HTML_A, "html", text,
-                                  previous_content_hash=first.sha256)
-    assert "content_hash" in str(exc.value)            # and it says which one is wanted
-
-
-def test_a_text_whose_hash_is_the_detector_hash_is_not_mistaken_for_the_wrong_kind(corpus):
-    # OLD_TEXT is exactly what the detector extracts from HTML_A, so the two hashes coincide
-    # and the value is right whichever name it goes by.
+def test_a_previous_hash_equal_to_the_text_hash_is_a_change_not_an_error(corpus):
+    # corpus-toolkit#246. The recorded baseline is a genuine content_hash that happens to equal
+    # the source_sha256 of the text being recorded (HTML: both hash the same normalised text).
+    # The detector hash then moves while the extracted text does not; that is a change.
     first = snapshots.record_snapshot(corpus, "rule-a", HTML_A, "html", OLD_TEXT)
     assert first.sha256 == first.content_hash
-    snap = snapshots.record_snapshot(corpus, "rule-a", HTML_B, "html", NEW_TEXT,
-                                     previous_content_hash=first.sha256)
+    snap = snapshots.record_snapshot(corpus, "rule-a", HTML_B, "html", OLD_TEXT,
+                                     previous_content_hash=first.content_hash)
+    assert snap.content_hash != first.content_hash
+    assert snap.sha256 == first.content_hash        # the text hash IS the previous value
     assert snap.fresh is True
 
 
-def test_a_wrong_kind_of_hash_writes_nothing(corpus):
+def test_a_previous_hash_equal_to_the_plain_sha256_of_the_new_bytes_can_be_genuine(corpus):
+    # corpus-toolkit#246. The plain-sha256 candidate is reachable on valid input: the baseline
+    # was recorded under a raw-hashed format (or the extraction was under 200 characters), and
+    # the same bytes now hash over their text. The previous value is genuine, it differs from the
+    # new content_hash, and it equals the new bytes' plain sha256.
     import hashlib
-    with pytest.raises(ValueError):
-        snapshots.record_snapshot(corpus, "rule-a", HTML_A, "html", OLD_TEXT,
-                                  previous_content_hash=hashlib.sha256(HTML_A).hexdigest())
-    assert not (corpus.snapshot_dir / "rule-a.html").exists()
+    plain = hashlib.sha256(HTML_A).hexdigest()
+    assert content_hash(HTML_A, "json") == plain
+    assert content_hash(HTML_A, "html") != plain
+    snap = snapshots.record_snapshot(corpus, "rule-a", HTML_A, "html", OLD_TEXT,
+                                     previous_content_hash=plain)
+    assert snap.fresh is True
 
 
 def test_a_hash_of_some_other_document_is_still_just_a_change(corpus):
-    # Only the two known wrong kinds are refused; any other well-formed hash is a prior state.
+    # Any well-formed hash is a prior state; only a malformed one is refused.
     snap = snapshots.record_snapshot(corpus, "rule-a", HTML_A, "html", OLD_TEXT,
                                      previous_content_hash="a" * 64)
     assert snap.fresh is True

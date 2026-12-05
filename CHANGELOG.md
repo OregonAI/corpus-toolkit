@@ -4,6 +4,23 @@ Release notes for `corpus-toolkit`, the shared platform every OregonAI corpus pi
 
 ## Unreleased
 
+### Fixed — `record_snapshot` no longer refuses a valid `previous_content_hash` (corpus-toolkit#246)
+
+v1.40.0 raised `ValueError` when `previous_content_hash` differed from the new bytes' `content_hash`
+and equalled either the plain sha256 of the new bytes or the `source_sha256` of the `text` given.
+Both values are what a genuine `content_hash` can equal. For HTML, and for a PDF whenever the
+detector's extraction and the corpus's normalise to the same string, `content_hash` and `source_sha256`
+hash the same text, so when the detector hash moved and the text did not (a `volatile_patterns` change,
+a markup change the extraction ignores) a correct baseline raised. The plain sha256 is equally
+reachable: a baseline recorded under a raw-hashed format or an extraction under 200 characters, then the
+same bytes hashed over their text (a format change, a changed extractor). The check is removed; a
+well-formed hash is read as the previous state and a differing one is a change. Only a value that is not
+64 lowercase hex digits still raises. What is lost: a caller that passes `source_sha256` or a plain
+sha256 by mistake no longer gets an error and reads every such source as changed (`fresh` True, so
+`retrieved` advances); the value to pass is the manifest `sha256` or `Snapshot.content_hash`.
+`MIGRATION.md` also corrects two statements in the #241 entry (body from a fresh extraction; "no worse
+than before").
+
 ## v1.40.0 — 2026-12-05
 
 ### Added — `record_snapshot(..., previous_content_hash=)`: `fresh` and the stale `.txt` judged from what the caller held before the fetch (corpus-toolkit#241)
@@ -24,8 +41,8 @@ the raw file first, it was False.)
   the `.txt` from `text`, or deletes it when `text` is None (so `hash_snapshot` falls back to the new
   raw bytes); a match leaves a committed `.txt` alone and `fresh` False. `None` or `""` is today's
   behaviour, byte for byte. A value that is not 64 lowercase hex digits raises `ValueError` before any
-  file is written, and so does a value that is not `content_hash` but the plain sha256 of the new bytes
-  or the `source_sha256` of the `text` given (the message names which).
+  file is written. (v1.40.0 also refused two other kinds of value; that check was removed, see the
+  Unreleased entry for corpus-toolkit#246.)
 - `Fetcher.snapshot` still returns `(body, fresh)` and unpacks as before, and copies and pickles; the
   result also has `.previous_content_hash`, the `content_hash` of what was at `dest` before the call
   (None when nothing was there), hashed only when read.
