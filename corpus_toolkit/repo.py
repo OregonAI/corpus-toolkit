@@ -560,7 +560,8 @@ def content_hash(raw: bytes, fmt: str,
         raw = normalize_volatile(raw, volatile_patterns)
         text = html_to_text(raw)
     else:
-        # binary formats with no text extractor (xls/xlsx/docx/pptx): raw-byte hash
+        # binary formats the hash does not extract (xls/xlsx/docx/pptx): raw-byte hash. docx and
+        # xlsx have shared readers (docx_to_text, xlsx_to_text) but the hash stays on the bytes (ADR-0020).
         return hashlib.sha256(raw).hexdigest()
     norm = normalize_ws(text)
     if len(norm) >= 200:
