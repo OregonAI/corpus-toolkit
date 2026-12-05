@@ -95,9 +95,10 @@ re-fetch and True on every run of a corpus that keeps no raw files.
 the bytes: it is "the new bytes hash differently", whatever is on disk, so a change the detector hash
 ignores (markup, a volatile token) reads False. A change drops the `.txt` it made stale (rewritten from
 `text`, or removed when there is none); a match leaves a `.txt` alone, though `Fetcher.snapshot` may
-already have deleted it when the bytes differed. Omitted, nothing changes. A value that is the plain
-sha256 of the new bytes or the `source_sha256` of the text given raises rather than reading as a
-change, since that would advance `retrieved` on unchanged documents. `Fetcher.snapshot` returns a
+already have deleted it when the bytes differed. Omitted, nothing changes. A value that is not 64
+lowercase hex digits raises. v1.40.0 also refused the plain sha256 of the new bytes and the
+`source_sha256` of the text given; that was withdrawn (corpus-toolkit#246) because a genuine
+`content_hash` can equal either, so a wrong kind passed by mistake reads as a change. `Fetcher.snapshot` returns a
 result that still unpacks as `(body, fresh)` and also carries `previous_content_hash` for the caller to
 pass on.
 
