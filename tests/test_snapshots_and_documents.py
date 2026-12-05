@@ -306,3 +306,123 @@ def test_refetch_with_no_raw_file_on_disk_keeps_the_committed_text(corpus):
     assert fresh is True and body == HTML_A
     assert txt.exists()
     assert txt.read_text() == "committed text " * 20
+
+
+# ------- record_snapshot told what the caller knew before the fetch (corpus-toolkit#241) ------
+
+HTML_B = HTML_A.replace(b"Rule A", b"Rule B")
+OLD_TEXT = "Rule A text. " * 40
+NEW_TEXT = "Rule B text. " * 40
+
+
+def test_refetch_through_the_fetcher_reports_fresh_and_writes_the_new_text(corpus):
+    # Shape A: the previous raw file is on disk, the Fetcher replaces it, record_snapshot is
+    # handed what the Fetcher knew.
+    f = _fetcher([HTML_A, HTML_B])
+    dest = corpus.snapshot_dir / "rule-a.html"
+    got = f.snapshot("https://example.gov/a", dest)
+    snapshots.record_snapshot(corpus, "rule-a", got[0], "html", OLD_TEXT)
+    got = f.snapshot("https://example.gov/a", dest, refetch=True)
+    snap = snapshots.record_snapshot(corpus, "rule-a", got[0], "html", NEW_TEXT,
+                                     previous_sha256=got.previous_sha256)
+    assert snap.fresh is True
+    assert snap.text_path.read_text() == NEW_TEXT
+
+
+def test_refetch_through_the_fetcher_over_identical_bytes_is_not_fresh(corpus):
+    f = _fetcher([HTML_A, HTML_A])
+    dest = corpus.snapshot_dir / "rule-a.html"
+    got = f.snapshot("https://example.gov/a", dest)
+    snapshots.record_snapshot(corpus, "rule-a", got[0], "html", OLD_TEXT)
+    got = f.snapshot("https://example.gov/a", dest, refetch=True)
+    snap = snapshots.record_snapshot(corpus, "rule-a", got[0], "html", NEW_TEXT,
+                                     previous_sha256=got.previous_sha256)
+    assert snap.fresh is False
+    assert snap.text_path.read_text() == OLD_TEXT
+
+
+def test_hash_only_corpus_refetch_of_changed_bytes_is_fresh_and_drops_the_stale_text(corpus):
+    # Shape B: a committed .txt and a recorded hash, no raw file on disk. The corpus passes the
+    # baseline its manifest already holds.
+    first = snapshots.record_snapshot(corpus, "rule-a", HTML_A, "html", OLD_TEXT)
+    (corpus.snapshot_dir / "rule-a.html").unlink()
+    snap = snapshots.record_snapshot(corpus, "rule-a", HTML_B, "html", NEW_TEXT,
+                                     previous_sha256=first.content_hash)
+    assert snap.fresh is True
+    assert snap.text_path.read_text() == NEW_TEXT
+
+
+def test_hash_only_corpus_with_no_new_text_does_not_keep_the_stale_text(corpus):
+    import hashlib
+    first = snapshots.record_snapshot(corpus, "rule-a", HTML_A, "html", OLD_TEXT)
+    (corpus.snapshot_dir / "rule-a.html").unlink()
+    snap = snapshots.record_snapshot(corpus, "rule-a", HTML_B, "html",
+                                     previous_sha256=first.content_hash)
+    assert snap.fresh is True
+    assert not (corpus.snapshot_dir / "rule-a.txt").exists()
+    assert snap.sha256 == hashlib.sha256(HTML_B).hexdigest()
+
+
+def test_hash_only_corpus_over_unchanged_bytes_is_not_fresh_and_keeps_its_text(corpus):
+    first = snapshots.record_snapshot(corpus, "rule-a", HTML_A, "html", OLD_TEXT)
+    (corpus.snapshot_dir / "rule-a.html").unlink()
+    snap = snapshots.record_snapshot(corpus, "rule-a", HTML_A, "html", "other extractor " * 20,
+                                     previous_sha256=first.content_hash)
+    assert snap.fresh is False
+    assert snap.text_path.read_text() == OLD_TEXT
+    assert snap.raw_path.read_bytes() == HTML_A      # the raw file is still written
+
+
+def test_a_hook_that_writes_the_raw_file_itself_is_fresh_when_the_bytes_changed(corpus):
+    # Shape C: the hook writes dest, then the shared flow calls record_snapshot with the
+    # baseline recorded before the fetch.
+    first = snapshots.record_snapshot(corpus, "rule-a", HTML_A, "html", OLD_TEXT)
+    dest = corpus.snapshot_dir / "rule-a.html"
+    dest.write_bytes(HTML_B)                           # the hook's own write
+    snap = snapshots.record_snapshot(corpus, "rule-a", HTML_B, "html", NEW_TEXT,
+                                     previous_sha256=first.content_hash)
+    assert snap.fresh is True
+    assert snap.text_path.read_text() == NEW_TEXT
+
+
+def test_without_previous_sha256_record_snapshot_behaves_as_before(corpus):
+    snapshots.record_snapshot(corpus, "rule-a", HTML_A, "html", OLD_TEXT)
+    (corpus.snapshot_dir / "rule-a.html").write_bytes(HTML_B)
+    snap = snapshots.record_snapshot(corpus, "rule-a", HTML_B, "html", NEW_TEXT)
+    assert snap.fresh is False
+    assert snap.text_path.read_text() == OLD_TEXT
+
+
+def test_a_first_fetch_is_fresh_with_or_without_previous_sha256(corpus):
+    assert snapshots.record_snapshot(corpus, "rule-a", HTML_A, "html", OLD_TEXT).fresh is True
+    assert snapshots.record_snapshot(corpus, "rule-b", HTML_A, "html", OLD_TEXT,
+                                     previous_sha256="").fresh is True
+
+
+def test_an_unrecorded_previous_hash_is_the_same_as_none(corpus):
+    snapshots.record_snapshot(corpus, "rule-a", HTML_A, "html", OLD_TEXT)
+    snap = snapshots.record_snapshot(corpus, "rule-a", HTML_A, "html", NEW_TEXT,
+                                     previous_sha256="")
+    assert snap.fresh is False and snap.text_path.read_text() == OLD_TEXT
+
+
+def test_a_previous_hash_that_is_not_a_sha256_fails_loudly(corpus):
+    with pytest.raises(ValueError, match="previous_sha256"):
+        snapshots.record_snapshot(corpus, "rule-a", HTML_A, "html", OLD_TEXT,
+                                  previous_sha256="not-a-hash")
+    assert not (corpus.snapshot_dir / "rule-a.html").exists()      # nothing written
+
+
+def test_fetcher_snapshot_still_unpacks_as_two_values_and_exposes_what_it_replaced(corpus):
+    f = _fetcher([HTML_A, HTML_B, HTML_B])
+    dest = corpus.snapshot_dir / "rule-a.html"
+    first = f.snapshot("https://example.gov/a", dest)
+    assert first.previous_sha256 is None               # nothing was on disk
+    body, fresh = first
+    assert (body, fresh) == (HTML_A, True)
+    second = f.snapshot("https://example.gov/a", dest, refetch=True)
+    assert second.previous_sha256 == content_hash(HTML_A, "html")
+    assert second.previous_sha256 != content_hash(HTML_B, "html")
+    cached = f.snapshot("https://example.gov/a", dest)
+    assert cached[1] is False
+    assert cached.previous_sha256 == content_hash(HTML_B, "html")
