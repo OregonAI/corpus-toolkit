@@ -4,6 +4,14 @@ Release notes for `corpus-toolkit`, the shared platform every OregonAI corpus pi
 
 ## Unreleased
 
+### Changed — `propagate-pin` merges a private repo's green bump itself (ADR-0014, amended)
+
+Private repos on this plan get neither branch protection nor auto-merge, so `gh pr merge --auto`
+was declined and the bump waited for a human (v1.39.0: corpus-chat#29, green). Now the job waits
+for the PR's own checks (up to 15 minutes) and squash-merges only if every one passed. A PR with
+no checks, or a red or unfinished check, is left open with a warning. The job timeout is 40 minutes.
+Public corpora are unchanged: they keep requesting auto-merge against their required checks.
+
 ## v1.39.0 — 2026-12-04
 
 ### Added — the drift detector paces itself per host and treats a 429 as "could not check" (corpus-toolkit#224, ADR-0021)

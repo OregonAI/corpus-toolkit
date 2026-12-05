@@ -104,8 +104,11 @@ the cost of a second mechanism.
 
 Branch protection becomes the real gate on the corpus tier: required status checks, zero
 required reviews, `allow_auto_merge` on. With one human operator and admin enforcement off,
-the review requirement was not gating anything; the checks were. The two private consumer
-repos cannot carry protection on the current plan and keep human merge for their rare bumps.
+the review requirement was not gating anything; the checks were. Private repos cannot
+carry protection on the current plan. Amended 2026-12-04: `propagate-pin` gates them
+itself, waiting for the bump PR's own checks and squash-merging only when every one passed;
+a PR with no checks, or a red or unfinished one, stays open for a human. (v1.39.0 left
+corpus-chat's green bump waiting on a human, which is what this removes.)
 
 Before the sweep that moved the corpora to `@v1`, every corpus read as held, so the first
 release under this gate was trivially green. That is the intended opt-in shape.
