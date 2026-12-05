@@ -4,6 +4,8 @@ Release notes for `corpus-toolkit`, the shared platform every OregonAI corpus pi
 
 ## Unreleased
 
+## v1.40.1 — 2026-12-05
+
 ### Fixed — `record_snapshot` no longer refuses a valid `previous_content_hash` (corpus-toolkit#246)
 
 v1.40.0 raised `ValueError` when `previous_content_hash` differed from the new bytes' `content_hash`
