@@ -62,7 +62,10 @@ jobs:
         # module unimportable, and CI went red at v1.5.0 and stayed red through v1.5.3
         # while every release reported "N tests pass" from a laptop that happened to have
         # mcp installed.
-        run: pip install -e ".[mcp,test]" "${{ matrix.mcp-spec }}"
+        #
+        # The xlsx extra is installed for the same reason: tests/test_xlsx_to_text.py needs openpyxl
+        # (corpus-toolkit#239), and with CI=true a missing openpyxl FAILS it rather than skipping.
+        run: pip install -e ".[mcp,test,xlsx]" "${{ matrix.mcp-spec }}"
       - name: Report which SDK is actually under test
         # Not decoration. The whole matrix is worthless if both legs silently resolve to
         # the same SDK — the suite would pass twice and prove one thing. Print the major

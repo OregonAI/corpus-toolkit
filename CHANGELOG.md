@@ -4,6 +4,34 @@ Release notes for `corpus-toolkit`, the shared platform every OregonAI corpus pi
 
 ## Unreleased
 
+### Added — `corpus_toolkit.xlsx_to_text`, a shared Excel (.xlsx) reader (corpus-toolkit#239)
+
+`states-career-technical-education` carried a reviewed Excel reader (checked over 18 real
+workbooks); it moves here, ahead of ADR-0020's "second corpus" rule, at the owner's request
+(ADR-0020, amended 2026-12-05). The text it produces is the corpus reader's text: both readers
+were run over the 18 workbooks and the output compared, identical for all 18.
+
+- `xlsx_to_text(raw: bytes) -> str`. Each sheet in workbook order under a line naming it; each row
+  that has text is one line, cells joined by ` | `; a merged cell is written once; a formula is read
+  as the result the workbook cached, and a formula with none is refused; line breaks inside a cell
+  become one space. Dates are written as the cell's number format shows them where that can be
+  rendered exactly (Excel's built-in, locale-dependent formats 14 and 22 as en-US `m/d/yyyy` and `m/d/yyyy h:mm`, for every workbook, plain `m`/`d`/`y` formats
+  such as `m\-yyyy`), otherwise as ISO; zero-padded formats (`000000`) keep their zeros; percent,
+  decimals, thousands separators and `$` are applied; any other number format is written as General would.
+- A hidden sheet that holds text follows the visible sheets under `Sheet (hidden in the workbook):
+  <name>`; hidden rows and columns are skipped, and a closing line counts those that held text.
+  `HIDDEN_SHEET_PREFIX` and `HIDDEN_SKIPPED_PREFIX` are exported; the "N rows, M columns" text after the second is
+  stable public surface.
+- Macro workbooks, password-protected (OLE) files, bytes that are not a workbook and a workbook with
+  no text in any visible sheet raise `XlsxReaderError`, a `ValueError`.
+- **New optional extra `xlsx`** (`openpyxl==3.1.5`, exactly what was tested). Importing the module
+  without it raises an `ImportError` naming `corpus-toolkit[xlsx]`. The template does not depend on it;
+  the tests job installs it so the tests run in CI.
+- The Fetcher and `content_hash` do not call it, and `fetch.UNSUPPORTED` still names `xlsx`: a
+  workbook's drift hash stays its raw bytes (ADR-0020 point 4). Only comments in `fetch.py` and
+  `repo.py` that said xlsx had no extractor changed.
+- Fixtures: three real workbooks in `tests/fixtures/xlsx/` (Kentucky, New Jersey, Iowa), with a README.
+
 ### Changed — `propagate-pin` merges a private repo's green bump itself (ADR-0014, amended)
 
 Private repos on this plan get neither branch protection nor auto-merge, so `gh pr merge --auto`

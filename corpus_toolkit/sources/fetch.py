@@ -89,7 +89,9 @@ MIN_INTERVAL = 2.0           # seconds between requests to the SAME host
 # will not serve us produces a recorded refusal instead of an ingest that never finishes.
 BACKOFF = (5.0, 15.0, 45.0)
 
-# Formats the platform has no extractor for. Reported by name rather than attempted, so the
+# Formats the fetch/ingest path does not read by itself. `docx` and `xlsx` DO have shared readers now
+# (`docx_to_text`, `xlsx_to_text`, ADR-0020); a corpus that uses one subtracts that format from this
+# set, and the set is unchanged so no corpus's behaviour moves. Reported by name rather than attempted, so the
 # log says "we cannot read this" instead of raising a parser error that reads like a corrupt
 # download. These are overwhelmingly application forms rather than law.
 UNSUPPORTED = frozenset({"doc", "docx", "xls", "xlsx", "pptx"})

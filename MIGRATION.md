@@ -1465,3 +1465,26 @@ therefore name two directories, one for this toolkit and one for an older one.
 - Verify it after a deploy: `index_status()` on the file backend should return `(True,
   "current")` on a fresh container, and `fts.db`'s mtime should be the image build time. Also
   check that semantic search is on (`available()`), since its failure is silent.
+
+
+### Unreleased — `corpus_toolkit.xlsx_to_text` replaces a corpus's copied Excel reader (corpus-toolkit#239)
+
+Nothing is required of a corpus that reads no workbooks. A corpus that carries its own reader
+(`states-career-technical-education`'s `src/xlsx_reader.py`) can switch:
+
+- add the extra to `requirements.txt`: `corpus-toolkit[xlsx] @ git+...` (alongside the extras it
+  already names). The extra pins `openpyxl==3.1.5`, so a corpus's own `openpyxl` pin can go.
+  `et_xmlfile` comes in unpinned, as openpyxl's own dependency; the reader never writes a workbook, so its
+  version cannot change the text. A corpus that locks its whole dependency tree keeps its own `et_xmlfile` pin;
+- change the import: `from corpus_toolkit.xlsx_to_text import xlsx_to_text` in place of
+  `from src.xlsx_reader import xlsx_to_text`. `HIDDEN_SHEET_PREFIX` and `HIDDEN_SKIPPED_PREFIX` keep
+  their names and values;
+- refusals now raise `XlsxReaderError`, a `ValueError` subclass, with the same messages, so an
+  `except ValueError` keeps working;
+- keep the corpus's conversion-notes wording and its identity check where they are: neither is in the toolkit.
+
+**The text does not change.** Both readers were run over the 18 workbooks in that corpus's
+snapshots: 18 of 18 identical, so no document needs re-deriving. Any CI job that imports the reader
+must install the extra; without it the import fails with a message naming `corpus-toolkit[xlsx]`.
+`fetch.UNSUPPORTED` and `content_hash` are unchanged: a corpus that reads workbooks already subtracts
+`xlsx` from `UNSUPPORTED` itself, and a workbook's drift hash is still its raw bytes (ADR-0020 point 4).
