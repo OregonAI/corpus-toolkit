@@ -275,15 +275,17 @@ def _curl_error(url: str, host: str, code: int, stderr: str) -> Exception:
 
 class Fetch(tuple):
     """What `Fetcher.snapshot` returns: still the two-tuple `(body, fresh)` it always was, so
-    `body, fresh = f.snapshot(...)` is unchanged, plus `previous_sha256`.
+    `body, fresh = f.snapshot(...)` is unchanged, plus `previous_content_hash`.
 
-    `previous_sha256` is the `content_hash` of the bytes that were at `dest` before this call
-    (the hash `record_snapshot(..., previous_sha256=...)` takes), or None when nothing was
-    there. Pass it straight on: `record_snapshot(..., previous_sha256=got.previous_sha256)`.
-    It is computed on first read, so a caller that never reads it pays nothing (a PDF's hash
-    runs `pdftotext`). The format comes from `dest`'s extension; a corpus that records under a
+    `previous_content_hash` is the `content_hash` of the bytes that were at `dest` before this
+    call (the hash `record_snapshot(..., previous_content_hash=...)` takes), or None when
+    nothing was there. Pass it straight on:
+    `record_snapshot(..., previous_content_hash=got.previous_content_hash)`.
+    The old bytes are kept on the result, but hashed only on first read (a PDF's hash runs
+    `pdftotext`). The format comes from `dest`'s extension; a corpus that records under a
     different (sniffed) format should name `dest` with that extension. None is not
     "unchanged": a corpus that keeps no raw files must pass the hash it recorded instead.
+    A corpus's own fetch hook that returns a plain tuple has no such attribute.
     """
 
     def __new__(cls, body: bytes, fresh: bool, previous_bytes: bytes | None = None,
@@ -292,8 +294,13 @@ class Fetch(tuple):
         self._previous = (previous_bytes, fmt, patterns)
         return self
 
+    def __getnewargs__(self):
+        # A tuple subclass is rebuilt by copy, deepcopy and pickle from `__getnewargs__`,
+        # whose default is the single tuple; `__new__` takes its fields separately.
+        return (self[0], self[1], *self._previous)
+
     @property
-    def previous_sha256(self) -> str | None:
+    def previous_content_hash(self) -> str | None:
         old, fmt, patterns = self._previous
         return None if old is None else content_hash(old, fmt, patterns)
 
@@ -327,8 +334,8 @@ class Fetcher:
       * `snapshot(url, dest, refetch=True)` that replaces an existing `dest` with different
         bytes also deletes the sibling `<stem>.txt` derived from the old ones (it is
         `record_snapshot`'s to write again). With no `dest` on disk it deletes nothing.
-        Its result is still `(body, fresh)` and also carries `previous_sha256`, to hand to
-        `record_snapshot(..., previous_sha256=...)` so that `fresh` there is right too.
+        Its result is still `(body, fresh)` and also carries `previous_content_hash`, to hand to
+        `record_snapshot(..., previous_content_hash=...)` so that `fresh` there is right too.
       * `transport`, `runner`, `sleep` and `clock` exist so tests can run it with no network and no
         waiting; production callers leave them alone.
     """
@@ -577,7 +584,7 @@ class Fetcher:
 
     def snapshot(self, url: str, dest: pathlib.Path, refetch: bool = False) -> Fetch:
         """Fetch to `dest` unless it already exists. Returns (bytes, fresh), as a `Fetch`
-        that also carries `previous_sha256`: what was at `dest` before, for `record_snapshot`.
+        that also carries `previous_content_hash`: what was at `dest` before, for `record_snapshot`.
 
         A `refetch` that replaces `dest` with different bytes also removes the sibling
         `<stem>.txt` extracted from the old ones, so the next `record_snapshot` writes the
