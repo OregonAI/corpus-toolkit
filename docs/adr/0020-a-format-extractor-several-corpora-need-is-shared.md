@@ -43,7 +43,8 @@ it.
   shared reader reads differently. states-government-it and states-career-technical-education
   do this after the release that ships #219.
 - A new external tool requirement comes with the reader (pandoc ≥ 3.11 for Word). It is
-  checked at call time with a clear error, and installed in the toolkit's own CI so the
+  checked with a clear error (at call time for pandoc; `xlsx_to_text`'s `openpyxl` is a Python
+  import, so it is reported when the module is imported), and installed in the toolkit's own CI so the
   reader's tests run there.
 - ADR-0016's list of shared primitives gains "format extractors once two corpora need them".
   Its boundary for everything else stands.
@@ -64,5 +65,6 @@ second corpus, and the next reader waits for one unless the owner asks again.
 - `content_hash` and the Fetcher do not call it (point 4): a workbook's drift hash stays its raw
   bytes, and `fetch.UNSUPPORTED` still names `xlsx`, as it still names `docx`.
 - Its external requirement is the `xlsx` extra (`openpyxl==3.1.5`, exactly the tested version). A
-  missing extra fails at import with a message naming it. The toolkit's CI installs the extra so
+  missing extra fails at import of the module, not at call time as pandoc does (openpyxl is a Python
+  import), with a message naming the extra. The toolkit's CI installs the extra so
   the reader's tests run there; the template does not depend on it.

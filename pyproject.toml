@@ -69,9 +69,9 @@ semantic = ["numpy"]
 # THE EXCEL READER'S ONLY DEPENDENCY (`corpus_toolkit.xlsx_to_text`, corpus-toolkit#239).
 #
 # Exactly the version TESTED, per the rule above: 3.1.5, the one the reader was written against
-# and checked over 18 real workbooks. openpyxl changes how it reports cell types, number formats
-# and hidden state between minors, and each of those is output text, so a range that admits an
-# untested 3.1.x would claim a guarantee nobody ran. Raise it only after the suite and a
+# and checked over 18 real workbooks. the reader's output is public surface and comes from how
+# openpyxl reports cell types, number formats and hidden state, which a different version may change,
+# so a range that admits an untested 3.1.x would claim a guarantee nobody ran. Raise it only after the suite and a
 # real-workbook diff have run against the version being admitted. NOT in the template's
 # requirements: only a corpus that reads workbooks adds `[xlsx]`, and the tests job installs it so
 # the reader's tests run in CI instead of skipping.

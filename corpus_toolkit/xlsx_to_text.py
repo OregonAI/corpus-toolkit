@@ -2,6 +2,9 @@
 
 Needs the `xlsx` extra (`corpus-toolkit[xlsx]`). Generic; no corpus-specific knowledge: what a
 corpus says about how it read a workbook (its conversion notes) stays in the corpus.
+
+The reader assumes every workbook is read as en-US shows it: Excel's built-in number formats that depend on the
+viewer's locale (ids 14 and 22) are rendered as en-US (m/d/yyyy, m/d/yyyy h:mm).
 """
 from __future__ import annotations
 
@@ -17,12 +20,15 @@ except ImportError as exc:      # the extra is optional: say which one to instal
     raise ImportError("corpus_toolkit.xlsx_to_text needs openpyxl: install the extra, "
                       "`pip install 'corpus-toolkit[xlsx]'`") from exc
 
+
 class XlsxReaderError(ValueError):
     """A workbook the reader will not turn into text. A ValueError, so a caller that already refuses bad
     input with ValueError keeps working."""
 
 
 HIDDEN_SHEET_PREFIX = "Sheet (hidden in the workbook): "
+# The text after HIDDEN_SKIPPED_PREFIX ("N row(s), M column(s)") is stable public surface (ADR-0020 point 3): a corpus
+# parses it, so do not reword it.
 HIDDEN_SKIPPED_PREFIX = "Hidden rows and columns with text, not mirrored: "
 
 
@@ -58,8 +64,9 @@ _RUNS = re.compile(r"y+|m+|d+|.")
 _ALLOWED = {"y": (2, 4), "m": (1, 2, 3, 4), "d": (1, 2)}
 _MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
            "November", "December"]
-# Built-in number formats Excel draws by locale; these workbooks were made in en-US, where 14 shows as m/d/yyyy and
-# 22 as m/d/yyyy h:mm (openpyxl names them mm-dd-yy and m/d/yy h:mm, which Excel does not show).
+# Built-in number formats Excel draws by the viewer's locale. The reader assumes en-US for every workbook and renders
+# them as en-US shows them (14 as m/d/yyyy, 22 as m/d/yyyy h:mm); openpyxl names them mm-dd-yy and m/d/yy h:mm,
+# which Excel does not show.
 _BUILTIN_EN_US = {14: "m/d/yyyy", 22: "m/d/yyyy h:mm"}
 
 

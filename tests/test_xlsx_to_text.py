@@ -188,6 +188,50 @@ def test_numbers_booleans_and_text_are_written_as_the_workbook_shows_them():
     assert xlsx_to_text(book(build)) == "S\n7 | 7 | 2.5 | TRUE | FALSE | 007 | 1234567 | 0.3\n"
 
 
+def with_raw_value(raw: bytes, ref: str, text: str) -> bytes:
+    """Put `text` in as the stored `<v>` of numeric cell `ref`: openpyxl normalises floats on save, a workbook
+    saved by Excel can carry the full 17-digit value."""
+    out = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(raw)) as src, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as dst:
+        for item in src.infolist():
+            data = src.read(item.filename)
+            if item.filename == "xl/worksheets/sheet1.xml":
+                xml, n = re.subn(rf'(<c r="{ref}"[^>]*><v>)[^<]*(</v>)', rf"\g<1>{text}\g<2>", data.decode())
+                assert n == 1
+                data = xml.encode()
+            dst.writestr(item, data)
+    return out.getvalue()
+
+
+def test_binary_float_noise_stored_in_the_workbook_is_not_shown():
+    def build(wb):
+        ws = wb.active
+        ws.title = "S"
+        ws.append([1.0, 1.0])
+    raw = with_raw_value(with_raw_value(book(build), "A1", "0.30000000000000004"), "B1", "2.9999999999999996")
+    assert xlsx_to_text(raw) == "S\n0.3 | 3\n"
+
+
+def test_a_tie_rounds_half_up_not_to_even():
+    def build(wb):
+        ws = wb.active
+        ws.title = "S"
+        ws.append([2.5, 0.125])
+        ws["A1"].number_format = "0"
+        ws["B1"].number_format = "0.00"
+    assert xlsx_to_text(book(build)) == "S\n3 | 0.13\n"
+
+
+def test_a_negative_number_keeps_its_sign_under_a_thousands_format():
+    def build(wb):
+        ws = wb.active
+        ws.title = "S"
+        ws.append([-1234.5, -0.5])
+        ws["A1"].number_format = "#,##0.00"
+        ws["B1"].number_format = "0%"
+    assert xlsx_to_text(book(build)) == "S\n-1,234.50 | -50%\n"
+
+
 def test_a_number_format_that_shows_a_percent_decimals_or_separators_is_applied():
     def build(wb):
         ws = wb.active
@@ -274,8 +318,12 @@ def test_built_in_date_format_22_is_month_day_year_with_a_24_hour_clock():
         ws = wb.active
         ws.title = "S"
         ws.append([datetime.datetime(2026, 7, 5, 9, 4)])
-        ws["A1"].number_format = "m/d/yyyy h:mm"
-    assert xlsx_to_text(book(build)) == "S\n7/5/2026 9:04\n"
+        ws["A1"].number_format = "m/d/yy h:mm"       # the string openpyxl stores as built-in id 22
+    raw = book(build)
+    # pin the premise: the cell really carries built-in id 22, so the lookup (not the custom-format path) runs
+    cell = openpyxl.load_workbook(io.BytesIO(raw))["S"]["A1"]
+    assert cell._style.numFmtId == 22
+    assert xlsx_to_text(raw) == "S\n7/5/2026 9:04\n"
 
 
 def test_a_cell_error_is_written_as_the_workbook_shows_it():

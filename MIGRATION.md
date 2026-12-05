@@ -1473,8 +1473,9 @@ Nothing is required of a corpus that reads no workbooks. A corpus that carries i
 (`states-career-technical-education`'s `src/xlsx_reader.py`) can switch:
 
 - add the extra to `requirements.txt`: `corpus-toolkit[xlsx] @ git+...` (alongside the extras it
-  already names). The extra pins `openpyxl==3.1.5`, so a corpus's own `openpyxl==3.1.5` and
-  `et_xmlfile` pins can go once the extra brings them;
+  already names). The extra pins `openpyxl==3.1.5`, so a corpus's own `openpyxl` pin can go.
+  `et_xmlfile` comes in unpinned, as openpyxl's own dependency; the reader never writes a workbook, so its
+  version cannot change the text. A corpus that locks its whole dependency tree keeps its own `et_xmlfile` pin;
 - change the import: `from corpus_toolkit.xlsx_to_text import xlsx_to_text` in place of
   `from src.xlsx_reader import xlsx_to_text`. `HIDDEN_SHEET_PREFIX` and `HIDDEN_SKIPPED_PREFIX` keep
   their names and values;
