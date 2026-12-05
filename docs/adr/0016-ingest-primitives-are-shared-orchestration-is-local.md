@@ -1,6 +1,6 @@
 # ADR-0016 — Ingest primitives are shared; ingest orchestration stays in the corpus
 
-**Status:** accepted · **Date:** 2026-09-04 · amended by [ADR-0018](0018-a-challenged-host-may-be-fetched-with-curl-under-the-same-user-agent.md) (an opt-in curl transport for challenged hosts, under the same User-Agent) · amended by [ADR-0019](0019-the-default-user-agent-is-the-conventional-crawler-form.md) (the User-Agent's form, and the robots product token) · amended by [ADR-0020](0020-a-format-extractor-several-corpora-need-is-shared.md) (a reader for a file format several corpora need is shared)
+**Status:** accepted · **Date:** 2026-09-04 · amended by [ADR-0018](0018-a-challenged-host-may-be-fetched-with-curl-under-the-same-user-agent.md) (an opt-in curl transport for challenged hosts, under the same User-Agent) · amended by [ADR-0019](0019-the-default-user-agent-is-the-conventional-crawler-form.md) (the User-Agent's form, and the robots product token) · amended by [ADR-0020](0020-a-format-extractor-several-corpora-need-is-shared.md) (a reader for a file format several corpora need is shared) · amended 2026-12-05 (a re-fetch drops the `.txt` it made stale)
 
 ## Context
 
@@ -71,3 +71,13 @@ matched against. It shares the baseline recorder and nothing else.
   refuses the honest agent is recorded as refusing, which is the truthful state.
 - Everything reachable from a corpus is public surface (AGENTS.md); these names are a
   compatibility commitment from v1.36.0.
+
+## Amendment, 2026-12-05 — a re-fetch drops the `.txt` it has just made stale (corpus-toolkit#236)
+
+The extracted `<id>.txt` is still `record_snapshot`'s to write, and its `fresh` flag is still the one
+that may advance `retrieved`. One thing is added to the fetching bullet: `Fetcher.snapshot(...,
+refetch=True)`, when it replaces an existing raw file with different bytes, deletes the sibling
+`.txt` derived from the old ones, because after that write `record_snapshot` can no longer see
+that anything changed. It deletes nothing when no raw file was on disk, and a corpus that keeps no
+raw files, or writes them in its own hook, is not covered. `record_snapshot(...).fresh` after such a
+re-fetch is False; that is unchanged here and is tracked in a separate issue.

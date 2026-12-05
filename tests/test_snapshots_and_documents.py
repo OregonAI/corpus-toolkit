@@ -291,3 +291,18 @@ def test_refetch_of_identical_bytes_keeps_the_committed_text(corpus):
     body, _ = f.snapshot("https://example.gov/a", dest, refetch=True)
     snap = snapshots.record_snapshot(corpus, "rule-a", body, "html", "other extractor " * 20)
     assert snap.text_path.read_text().startswith("first extraction")
+
+
+def test_refetch_with_no_raw_file_on_disk_keeps_the_committed_text(corpus):
+    # A corpus that does not keep raw files (or a fresh checkout) has a committed .txt and
+    # nothing at `dest`. The Fetcher cannot see that anything changed, so it must not delete.
+    f = _fetcher([HTML_A])
+    dest = corpus.snapshot_dir / "rule-a.html"
+    txt = corpus.snapshot_dir / "rule-a.txt"
+    txt.parent.mkdir(parents=True, exist_ok=True)
+    txt.write_text("committed text " * 20)
+    assert not dest.exists()
+    body, fresh = f.snapshot("https://example.gov/a", dest, refetch=True)
+    assert fresh is True and body == HTML_A
+    assert txt.exists()
+    assert txt.read_text() == "committed text " * 20

@@ -298,6 +298,9 @@ class Fetcher:
         fetched with the system curl, same User-Agent, remembered per host. To use it from
         a corpus that may run on an older toolkit, feature-detect:
         `"curl_on_challenge" in inspect.signature(Fetcher.__init__).parameters`.
+      * `snapshot(url, dest, refetch=True)` that replaces an existing `dest` with different
+        bytes also deletes the sibling `<stem>.txt` derived from the old ones (it is
+        `record_snapshot`'s to write again). With no `dest` on disk it deletes nothing.
       * `transport`, `runner`, `sleep` and `clock` exist so tests can run it with no network and no
         waiting; production callers leave them alone.
     """
@@ -566,8 +569,9 @@ class Fetcher:
         # replaced. `record_snapshot` keeps a committed `.txt` whenever the raw bytes on disk
         # equal the ones it is given, and after this write they always do, so a stale `.txt`
         # would survive and `source_sha256` would hash the old text (corpus-toolkit#236).
-        # Identical bytes keep their `.txt`: nothing it was derived from changed.
-        if dest.is_file() and dest.read_bytes() != got.body and dest.suffix != ".txt":
+        # Identical bytes keep their `.txt`: nothing it was derived from changed. With no
+        # `dest` on disk there is nothing to compare, so a committed `.txt` is left alone.
+        if dest.is_file() and dest.read_bytes() != got.body:
             dest.with_suffix(".txt").unlink(missing_ok=True)
         dest.write_bytes(got.body)
         return got.body, True
