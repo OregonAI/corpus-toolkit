@@ -4,6 +4,41 @@ Release notes for `corpus-toolkit`, the shared platform every OregonAI corpus pi
 
 ## Unreleased
 
+### Added — `record_snapshot(..., previous_content_hash=)`: `fresh` and the stale `.txt` judged from what the caller held before the fetch (corpus-toolkit#241)
+
+After a changed-bytes re-fetch through `Fetcher.snapshot`, `record_snapshot(...).fresh` was False,
+because the Fetcher had already written the new bytes and `record_snapshot` found them equal to the
+disk. ADR-0016 makes that flag the one that may advance `retrieved`, so `retrieved` stayed put and
+anything written only when `fresh` (extracted text, OCR sidecars) kept describing the old bytes. A
+caller that hands bytes straight to `record_snapshot` for a corpus that keeps no raw files had the
+opposite fault: no raw on disk, so `fresh` was True on every run. (Through the Fetcher, which writes
+the raw file first, it was False.)
+
+- `record_snapshot(config, source_id, raw, fmt, text=None, *, baseline=True, previous_content_hash=None)`.
+  `previous_content_hash` is the `content_hash` (the manifest's `sha256`, `Snapshot.content_hash`) of the
+  bytes the caller held before this fetch. Given, `fresh` follows that hash, not the bytes: it is True
+  exactly when the new bytes' `content_hash` differs from it, whatever is on disk, so a change the
+  detector hash ignores (markup, PDF metadata, a `volatile_patterns` token) reads False. A change rewrites
+  the `.txt` from `text`, or deletes it when `text` is None (so `hash_snapshot` falls back to the new
+  raw bytes); a match leaves a committed `.txt` alone and `fresh` False. `None` or `""` is today's
+  behaviour, byte for byte. A value that is not 64 lowercase hex digits raises `ValueError` before any
+  file is written, and so does a value that is not `content_hash` but the plain sha256 of the new bytes
+  or the `source_sha256` of the `text` given (the message names which).
+- `Fetcher.snapshot` still returns `(body, fresh)` and unpacks as before, and copies and pickles; the
+  result also has `.previous_content_hash`, the `content_hash` of what was at `dest` before the call
+  (None when nothing was there), hashed only when read.
+- Unchanged: `content_hash`, `hash_snapshot`, what either covers, and the #236 deletion in
+  `Fetcher.snapshot`, which still protects a caller that adopts nothing.
+
+A corpus that does nothing sees no difference from the previous release. See MIGRATION.
+
+**Limit.** The manifest `sha256` is "what you held" only if nothing moved it after the last ingest.
+`corpus-detect-changes` seeds an empty baseline on every run, and `--record-baseline=refresh` replaces a
+recorded one; either leaves a baseline that already equals the new bytes, so a real change then reads as
+unchanged. A source seeded or refreshed since its last ingest must be re-ingested once WITHOUT
+`previous_content_hash` (and, where a raw file is kept, with its `.txt` deleted first so it is
+rewritten) to bring text and baseline back together.
+
 ### Fixed — `Fetcher.snapshot(refetch=True)` no longer leaves the old extracted `.txt` behind (corpus-toolkit#236)
 
 A re-fetch wrote the new raw bytes to `<id>.<fmt>` before `record_snapshot` compared them, so
@@ -20,11 +55,7 @@ previous bytes, so a committed `.txt` stays. It does not cover a corpus whose ow
 writes the raw file itself and never calls `Fetcher.snapshot`. Both must keep dropping
 `<id>.txt` themselves when their fetch was fresh and the bytes changed.
 
-Not fixed, tracked in #241: after a changed-bytes re-fetch through
-`Fetcher.snapshot`, `record_snapshot(...).fresh` is False (the bytes already match the disk), and
-ADR-0016 makes that flag the one that may advance `retrieved`. A caller that takes `retrieved`
-from it does not advance it, and anything keyed on it (for example a sidecar written only when
-fresh) is not rewritten. This change does not alter that flag or the ADR.
+The `fresh` flag and the two uncovered shapes are addressed by the entry below (#241).
 
 ### Added — `corpus_toolkit.xlsx_to_text`, a shared Excel (.xlsx) reader (corpus-toolkit#239)
 

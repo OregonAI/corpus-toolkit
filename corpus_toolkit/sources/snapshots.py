@@ -21,12 +21,37 @@ nine) the manifest baseline -- and they disagreed about the parts that matter:
 """
 from __future__ import annotations
 
+import hashlib
+import re
 import time
 from pathlib import Path
 from typing import NamedTuple
 
-from corpus_toolkit.repo import content_hash, hash_snapshot, parse_frontmatter
+from corpus_toolkit.repo import content_hash, hash_snapshot, normalize_ws, parse_frontmatter
 from corpus_toolkit.sources import manifest
+
+
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def _wrong_kind(given: str, raw: bytes, text: str | None) -> str | None:
+    """Name the other hash `given` is, when it is one a caller is likely to pass by mistake:
+    the plain sha256 of the new bytes, or the `source_sha256` that `hash_snapshot` would give
+    for the text being recorded (same rule: normalized text of 200 characters or more, else
+    the raw bytes). The committed `.txt` is deliberately not a candidate: where a corpus's text
+    is the detector's own extraction its hash IS the right previous value, and nothing could
+    tell the two apart."""
+    plain = hashlib.sha256(raw).hexdigest()
+    if given == plain:
+        return "the plain sha256 of the new bytes"
+
+    def of_text(t: str) -> str:
+        norm = normalize_ws(t)
+        return hashlib.sha256(norm.encode("utf-8")).hexdigest() if len(norm) >= 200 else plain
+
+    if text is not None and given == of_text(text):
+        return "the source_sha256 of the text being recorded"
+    return None
 
 
 class Snapshot(NamedTuple):
@@ -34,19 +59,36 @@ class Snapshot(NamedTuple):
     fmt: str
     raw_path: Path
     text_path: Path | None
-    fresh: bool              # the raw bytes are new or changed on disk
+    fresh: bool              # the bytes are new or changed (against `previous_content_hash` when given, else the disk)
     sha256: str              # for the document's `source_sha256` (hash_snapshot)
     content_hash: str        # the drift baseline (content_hash with this corpus's patterns)
     baseline: str            # "written" | "current" | "undeclared" | "skipped"
 
 
 def record_snapshot(config, source_id: str, raw: bytes, fmt: str, text: str | None = None,
-                    *, baseline: bool = True) -> Snapshot:
+                    *, baseline: bool = True, previous_content_hash: str | None = None) -> Snapshot:
     """Write `<snapshot_dir>/<id>.<fmt>` (and `<id>.txt` when `text` is given), hash both
     ways, and move the manifest baseline. Returns what was written and computed.
 
     `fresh` is True when the raw bytes are new or differ from what was on disk; a re-run over
     unchanged bytes writes nothing and reports fresh=False, so `retrieved` can stay put.
+
+    `previous_content_hash` is what the caller knew BEFORE this fetch: the detector hash
+    (`content_hash`, the manifest's `sha256`, `Snapshot.content_hash`) of the bytes it held
+    until now. The disk cannot answer that when something already wrote the new bytes there
+    (`Fetcher.snapshot`, a corpus's own fetch hook) or when no raw file is kept at all. With
+    it, `fresh` follows that hash and not the bytes: it is True when the new bytes'
+    `content_hash` differs from it, whatever is on disk, so a change to the bytes that the
+    detector hash ignores (markup, PDF metadata, a `volatile_patterns` token) reads False.
+    A change drops the `.txt` it made stale: it is rewritten from `text`, or removed when
+    `text` is None so that `hash_snapshot` falls back to the new raw bytes. A hash that
+    matches does not touch the `.txt` here, and the raw file is still written if the disk
+    differs; `Fetcher.snapshot` may already have deleted that `.txt` when the bytes differed
+    (then `text` rewrites it, and with `text=None` it stays absent). `None` or "" (nothing
+    recorded) changes nothing: `fresh` is judged from the disk, exactly as before. Anything
+    that is not 64 lowercase hex digits raises `ValueError` before anything is written, and
+    so does a value that is not `content_hash` but the plain sha256 of the new bytes or the
+    `source_sha256` of the `text` given: those would read as a change when nothing changed.
     The `.txt` is written when the raw bytes are fresh or no `.txt` exists yet -- the
     committed text is what `hash_snapshot` reads, deliberately never re-derived on a later
     run whose extractor may differ.
@@ -61,19 +103,43 @@ def record_snapshot(config, source_id: str, raw: bytes, fmt: str, text: str | No
     The baseline hash of a PDF is taken over `pdftotext -layout` output, exactly as the drift
     detector takes it, so `pdftotext` must be installed wherever PDFs are ingested.
     """
+    if previous_content_hash and not _SHA256.fullmatch(previous_content_hash):
+        raise ValueError(f"previous_content_hash must be the 64 lowercase hex digits of the "
+                         f"content_hash the caller recorded before this fetch (or None), "
+                         f"got {previous_content_hash!r}")
     snapshot_dir = Path(config.snapshot_dir)
     snapshot_dir.mkdir(parents=True, exist_ok=True)
     raw_path = snapshot_dir / f"{source_id}.{fmt}"
-    fresh = not (raw_path.is_file() and raw_path.read_bytes() == raw)
-    if fresh:
+    patterns = getattr(config, "volatile_patterns", ()) or ()
+    chash: str | None = None
+    changed = False                  # the caller said so, with a hash that differs from ours
+    on_disk = raw_path.is_file() and raw_path.read_bytes() == raw
+    fresh = not on_disk
+    if previous_content_hash:
+        chash = content_hash(raw, fmt, patterns)
+        changed = chash != previous_content_hash
+        if changed:
+            kind = _wrong_kind(previous_content_hash, raw, text)
+            if kind:
+                raise ValueError(
+                    f"previous_content_hash is {kind}, not the content_hash. The wanted value "
+                    f"is the manifest's `sha256` / `Snapshot.content_hash` of the bytes held "
+                    f"before this fetch; the kind passed here differs from it for any format "
+                    f"hashed over extracted text, so it would read as a change when nothing "
+                    f"changed.")
+        fresh = changed
+    if not on_disk:
         raw_path.write_bytes(raw)
     text_path: Path | None = None
     if text is not None:
         text_path = snapshot_dir / f"{source_id}.txt"
         if fresh or not text_path.is_file():
             text_path.write_text(text, encoding="utf-8")
+    elif changed:
+        (snapshot_dir / f"{source_id}.txt").unlink(missing_ok=True)
     sha = hash_snapshot(source_id, fmt, snapshot_dir)
-    chash = content_hash(raw, fmt, getattr(config, "volatile_patterns", ()) or ())
+    if chash is None:
+        chash = content_hash(raw, fmt, patterns)
     state = "skipped"
     if baseline:
         try:

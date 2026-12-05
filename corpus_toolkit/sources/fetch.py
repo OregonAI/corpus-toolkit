@@ -77,6 +77,7 @@ from typing import Callable, NamedTuple
 
 import httpx
 
+from corpus_toolkit.repo import content_hash
 from corpus_toolkit.sources import robots, tls
 
 TIMEOUT = 120.0
@@ -272,6 +273,38 @@ def _curl_error(url: str, host: str, code: int, stderr: str) -> Exception:
     return FetchError(f"{url}: curl failed (exit {code}: {stderr})")
 
 
+class Fetch(tuple):
+    """What `Fetcher.snapshot` returns: still the two-tuple `(body, fresh)` it always was, so
+    `body, fresh = f.snapshot(...)` is unchanged, plus `previous_content_hash`.
+
+    `previous_content_hash` is the `content_hash` of the bytes that were at `dest` before this
+    call (the hash `record_snapshot(..., previous_content_hash=...)` takes), or None when
+    nothing was there. Pass it straight on:
+    `record_snapshot(..., previous_content_hash=got.previous_content_hash)`.
+    The old bytes are kept on the result, but hashed only on first read (a PDF's hash runs
+    `pdftotext`). The format comes from `dest`'s extension; a corpus that records under a
+    different (sniffed) format should name `dest` with that extension. None is not
+    "unchanged": a corpus that keeps no raw files must pass the hash it recorded instead.
+    A corpus's own fetch hook that returns a plain tuple has no such attribute.
+    """
+
+    def __new__(cls, body: bytes, fresh: bool, previous_bytes: bytes | None = None,
+                fmt: str = "", patterns=()):
+        self = super().__new__(cls, (body, fresh))
+        self._previous = (previous_bytes, fmt, patterns)
+        return self
+
+    def __getnewargs__(self):
+        # A tuple subclass is rebuilt by copy, deepcopy and pickle from `__getnewargs__`,
+        # whose default is the single tuple; `__new__` takes its fields separately.
+        return (self[0], self[1], *self._previous)
+
+    @property
+    def previous_content_hash(self) -> str | None:
+        old, fmt, patterns = self._previous
+        return None if old is None else content_hash(old, fmt, patterns)
+
+
 class Fetcher:
     """One HTTP/2 client per corpus, with the platform's fetch discipline built in.
 
@@ -301,6 +334,8 @@ class Fetcher:
       * `snapshot(url, dest, refetch=True)` that replaces an existing `dest` with different
         bytes also deletes the sibling `<stem>.txt` derived from the old ones (it is
         `record_snapshot`'s to write again). With no `dest` on disk it deletes nothing.
+        Its result is still `(body, fresh)` and also carries `previous_content_hash`, to hand to
+        `record_snapshot(..., previous_content_hash=...)` so that `fresh` there is right too.
       * `transport`, `runner`, `sleep` and `clock` exist so tests can run it with no network and no
         waiting; production callers leave them alone.
     """
@@ -547,8 +582,9 @@ class Fetcher:
             body_path.unlink(missing_ok=True)
             head_path.unlink(missing_ok=True)
 
-    def snapshot(self, url: str, dest: pathlib.Path, refetch: bool = False) -> tuple[bytes, bool]:
-        """Fetch to `dest` unless it already exists. Returns (bytes, fresh).
+    def snapshot(self, url: str, dest: pathlib.Path, refetch: bool = False) -> Fetch:
+        """Fetch to `dest` unless it already exists. Returns (bytes, fresh), as a `Fetch`
+        that also carries `previous_content_hash`: what was at `dest` before, for `record_snapshot`.
 
         A `refetch` that replaces `dest` with different bytes also removes the sibling
         `<stem>.txt` extracted from the old ones, so the next `record_snapshot` writes the
@@ -561,9 +597,13 @@ class Fetcher:
         uses to judge staleness.
         """
         dest = pathlib.Path(dest)
+        fmt = dest.suffix.lstrip(".").lower()
+        patterns = getattr(self.config, "volatile_patterns", ()) or ()
         if dest.is_file() and not refetch:
-            return dest.read_bytes(), False
+            body = dest.read_bytes()
+            return Fetch(body, False, body, fmt, patterns)
         got = self.get(url)
+        before = dest.read_bytes() if dest.is_file() else None
         dest.parent.mkdir(parents=True, exist_ok=True)
         # The extracted `<id>.txt` beside `dest` was derived from the bytes about to be
         # replaced. `record_snapshot` keeps a committed `.txt` whenever the raw bytes on disk
@@ -571,7 +611,7 @@ class Fetcher:
         # would survive and `source_sha256` would hash the old text (corpus-toolkit#236).
         # Identical bytes keep their `.txt`: nothing it was derived from changed. With no
         # `dest` on disk there is nothing to compare, so a committed `.txt` is left alone.
-        if dest.is_file() and dest.read_bytes() != got.body:
+        if before is not None and before != got.body:
             dest.with_suffix(".txt").unlink(missing_ok=True)
         dest.write_bytes(got.body)
-        return got.body, True
+        return Fetch(got.body, True, before, fmt, patterns)
