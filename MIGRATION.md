@@ -1489,6 +1489,52 @@ must install the extra; without it the import fails with a message naming `corpu
 `fetch.UNSUPPORTED` and `content_hash` are unchanged: a corpus that reads workbooks already subtracts
 `xlsx` from `UNSUPPORTED` itself, and a workbook's drift hash is still its raw bytes (ADR-0020 point 4).
 
+### Unreleased — tell `record_snapshot` what you held before the fetch (corpus-toolkit#241)
+
+`record_snapshot(config, sid, raw, fmt, text, previous_sha256=...)` is new and optional. Give it the
+`content_hash` of the bytes you held before this fetch (the `sha256` in your source manifest, or
+`Snapshot.content_hash` from the last record) and `fresh` is True exactly when the new bytes hash
+differently, whatever is on disk; a change also drops the `.txt` it made stale. It must be that
+hash, not the file's plain sha256 and not the document's `source_sha256`: for a page or PDF those are
+different values and every run would read as changed. A malformed value raises `ValueError`.
+
+**What happens if you do nothing:** nothing. Without the argument `fresh` is judged from the disk, as
+before, and #236's deletion in `Fetcher.snapshot` still applies. You keep the faults below.
+
+**Shape A, you re-fetch through `Fetcher.snapshot` with the raw file kept on disk.** Keep the result
+and pass its hash on:
+
+    got = fetcher.snapshot(url, dest, refetch=refetch)     # still unpacks as (raw, fresh)
+    raw, fetched = got
+    snap = record_snapshot(config, sid, raw, fmt, text, previous_sha256=got.previous_sha256)
+
+`got.previous_sha256` is None when no `dest` was on disk, which is today's behaviour, not "unchanged".
+It is taken with the format of `dest`'s extension; if you record under a sniffed format, name `dest`
+with it. Read `snap.fresh` (not the Fetcher's `fresh`, which is True after any re-fetch) for `retrieved`
+and for sidecars written only when fresh.
+
+**Shape B, a hash-only corpus: committed `.txt`, recorded hash, no raw file.** Read the baseline from
+your manifest before fetching and pass it; `Fetcher.snapshot` has nothing to compare, so its value is None:
+
+    previous = src.get("sha256") or None       # the group-file entry for this source
+    snap = record_snapshot(config, sid, raw, fmt, text, previous_sha256=previous)
+
+Unchanged bytes now give `fresh=False` and keep the committed text, where a missing raw file gave True
+on every run; changed bytes give True and the new text. A source with no recorded baseline is judged
+from the disk as before. A private "if fresh: delete the `.txt`" step is then redundant for that source.
+
+**Shape C, a hook that writes the raw file itself.** Take the hash before the hook runs (the manifest
+value as in B, or `content_hash(old_bytes, fmt, config.volatile_patterns)` if the old file is on disk)
+and pass it to the `record_snapshot` call that follows the hook. The hook needs no change.
+
+**Finding documents whose `retrieved` did not advance in the past.** It cannot be detected from the
+repository alone: the old and the new text both agree with their own `source_sha256`, and `retrieved` is
+a date that nothing records the cause of. Two things can narrow it. A corpus that keeps raw files can
+re-derive text and diff it against the committed `.txt` (see the #236 entry below). Any corpus can
+compare each manifest `sha256` against a fresh `content_hash` of the live source (`corpus-detect-changes`
+reports exactly that); a source it reports changed whose document's `retrieved` is older than the
+change is a candidate, to be re-ingested with `previous_sha256` set.
+
 ### Unreleased — a re-fetch drops the stale extracted `.txt` (corpus-toolkit#236)
 
 `Fetcher.snapshot(url, dest, refetch=True)` now deletes `<id>.txt` beside `dest` when it replaces
@@ -1516,7 +1562,5 @@ checks that each full-text line of a verbatim document appears, in order, in the
 catches added or changed lines but not lines deleted from the source. A hash-only corpus has no raw
 files to re-derive from and must re-fetch to measure.
 
-**Also not changed**, tracked in #241: after such a re-fetch `record_snapshot(...).fresh`
-is False because the fetcher already wrote the bytes. ADR-0016 keeps that flag as the one that may
-advance `retrieved`, so a caller that takes `retrieved` from it, or writes a sidecar only when it is
-true, is unaffected by this fix and still sees False.
+**Also not changed here**: after such a re-fetch `record_snapshot(...).fresh` is False. That, and the
+two uncovered shapes, are addressed by the next entry (#241).

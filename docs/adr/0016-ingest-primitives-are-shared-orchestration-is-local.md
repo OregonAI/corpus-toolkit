@@ -1,6 +1,6 @@
 # ADR-0016 — Ingest primitives are shared; ingest orchestration stays in the corpus
 
-**Status:** accepted · **Date:** 2026-09-04 · amended by [ADR-0018](0018-a-challenged-host-may-be-fetched-with-curl-under-the-same-user-agent.md) (an opt-in curl transport for challenged hosts, under the same User-Agent) · amended by [ADR-0019](0019-the-default-user-agent-is-the-conventional-crawler-form.md) (the User-Agent's form, and the robots product token) · amended by [ADR-0020](0020-a-format-extractor-several-corpora-need-is-shared.md) (a reader for a file format several corpora need is shared) · amended 2026-12-05 (a re-fetch drops the `.txt` it made stale)
+**Status:** accepted · **Date:** 2026-09-04 · amended by [ADR-0018](0018-a-challenged-host-may-be-fetched-with-curl-under-the-same-user-agent.md) (an opt-in curl transport for challenged hosts, under the same User-Agent) · amended by [ADR-0019](0019-the-default-user-agent-is-the-conventional-crawler-form.md) (the User-Agent's form, and the robots product token) · amended by [ADR-0020](0020-a-format-extractor-several-corpora-need-is-shared.md) (a reader for a file format several corpora need is shared) · amended 2026-12-05 (a re-fetch drops the `.txt` it made stale) · amended 2026-12-05 (`record_snapshot` can be told what the caller knew before the fetch)
 
 ## Context
 
@@ -81,3 +81,23 @@ refetch=True)`, when it replaces an existing raw file with different bytes, dele
 that anything changed. It deletes nothing when no raw file was on disk, and a corpus that keeps no
 raw files, or writes them in its own hook, is not covered. `record_snapshot(...).fresh` after such a
 re-fetch is False; that is unchanged here and is tracked in a separate issue.
+
+## Amendment, 2026-12-05 (second) — `record_snapshot` can be told what the caller knew before the fetch (corpus-toolkit#241)
+
+`fresh` is still `record_snapshot`'s, and still the one flag that may advance `retrieved`. What
+changes is what it can judge from. Comparing against the disk fails whenever something has already
+written the new bytes there (`Fetcher.snapshot`, a corpus's own fetch hook) and whenever no raw file
+is kept, so the one function the ADR names as owning `fresh` reported False after a changed-bytes
+re-fetch and True on every run of a corpus that keeps no raw files.
+
+`record_snapshot(..., previous_sha256=)` takes the detector hash (`content_hash`, the manifest's
+`sha256`) of the bytes the caller held before the fetch. When given, `fresh` is "the new bytes hash
+differently", whatever is on disk, and a change drops the `.txt` it made stale (rewritten from `text`,
+or removed when there is none). Omitted, nothing changes. `Fetcher.snapshot` returns a result that
+still unpacks as `(body, fresh)` and also carries `previous_sha256` for the caller to pass on.
+
+Chosen over a `fetched=` flag: a flag says bytes arrived, not that they changed, so a caller passing it
+after every re-fetch would advance `retrieved` on unchanged documents with nothing to fail, and a corpus
+that keeps no raw files would have to do the comparison itself to compute it. A hash is something such a
+corpus already stores. The Fetcher-side deletion from #236 stays: it is what protects a caller that does
+not adopt the argument, and it is harmless to one that does (the `.txt` is rewritten either way).

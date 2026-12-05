@@ -4,6 +4,29 @@ Release notes for `corpus-toolkit`, the shared platform every OregonAI corpus pi
 
 ## Unreleased
 
+### Added — `record_snapshot(..., previous_sha256=)`: `fresh` and the stale `.txt` judged from what the caller held before the fetch (corpus-toolkit#241)
+
+After a changed-bytes re-fetch through `Fetcher.snapshot`, `record_snapshot(...).fresh` was False,
+because the Fetcher had already written the new bytes and `record_snapshot` found them equal to the
+disk. ADR-0016 makes that flag the one that may advance `retrieved`, so `retrieved` stayed put and
+anything written only when `fresh` (extracted text, OCR sidecars) kept describing the old bytes. A
+corpus that keeps no raw files had the opposite fault: no raw on disk, so `fresh` was True on every run.
+
+- `record_snapshot(config, source_id, raw, fmt, text=None, *, baseline=True, previous_sha256=None)`.
+  `previous_sha256` is the `content_hash` (the manifest's `sha256`, `Snapshot.content_hash`) of the
+  bytes the caller held before this fetch. Given, `fresh` is True exactly when the new bytes hash
+  differently, whatever is on disk; a change rewrites the `.txt` from `text`, or deletes it when `text`
+  is None (so `hash_snapshot` falls back to the new raw bytes); the same hash leaves a committed `.txt`
+  alone and `fresh` False. `None` or `""` is today's behaviour, byte for byte. Anything else that is
+  not 64 hex digits raises `ValueError` before any file is written.
+- `Fetcher.snapshot` still returns `(body, fresh)` and unpacks as before; the result also has
+  `.previous_sha256`, the `content_hash` of what was at `dest` before the call (None when nothing was
+  there), computed only when read.
+- Unchanged: `content_hash`, `hash_snapshot`, what either covers, and the #236 deletion in
+  `Fetcher.snapshot`, which still protects a caller that adopts nothing.
+
+A corpus that does nothing sees no difference from the previous release. See MIGRATION.
+
 ### Fixed — `Fetcher.snapshot(refetch=True)` no longer leaves the old extracted `.txt` behind (corpus-toolkit#236)
 
 A re-fetch wrote the new raw bytes to `<id>.<fmt>` before `record_snapshot` compared them, so
@@ -20,11 +43,7 @@ previous bytes, so a committed `.txt` stays. It does not cover a corpus whose ow
 writes the raw file itself and never calls `Fetcher.snapshot`. Both must keep dropping
 `<id>.txt` themselves when their fetch was fresh and the bytes changed.
 
-Not fixed, tracked in #241: after a changed-bytes re-fetch through
-`Fetcher.snapshot`, `record_snapshot(...).fresh` is False (the bytes already match the disk), and
-ADR-0016 makes that flag the one that may advance `retrieved`. A caller that takes `retrieved`
-from it does not advance it, and anything keyed on it (for example a sidecar written only when
-fresh) is not rewritten. This change does not alter that flag or the ADR.
+The `fresh` flag and the two uncovered shapes are addressed by the entry below (#241).
 
 ### Added — `corpus_toolkit.xlsx_to_text`, a shared Excel (.xlsx) reader (corpus-toolkit#239)
 
