@@ -77,15 +77,18 @@ def record_snapshot(config, source_id: str, raw: bytes, fmt: str, text: str | No
     (`content_hash`, the manifest's `sha256`, `Snapshot.content_hash`) of the bytes it held
     until now. The disk cannot answer that when something already wrote the new bytes there
     (`Fetcher.snapshot`, a corpus's own fetch hook) or when no raw file is kept at all. With
-    it, `fresh` is "the new bytes' `content_hash` differs from `previous_content_hash`", whatever
-    is on disk, and a change drops the `.txt` it made stale: it is rewritten from `text`, or
-    removed when `text` is None so that `hash_snapshot` falls back to the new raw bytes. A
-    hash that matches leaves the committed `.txt` alone; the raw file is still written if the
-    disk differs. `None` or "" (nothing recorded) changes nothing: `fresh` is judged from
-    the disk, exactly as before. Anything else that is not 64 hex digits raises `ValueError`
-    before anything is written. It must be the SAME hash `content_hash` gives: the plain
-    sha256 of the file or `source_sha256` are different hashes and would read as a change
-    for any format whose detector hash is taken over extracted text.
+    it, `fresh` follows that hash and not the bytes: it is True when the new bytes'
+    `content_hash` differs from it, whatever is on disk, so a change to the bytes that the
+    detector hash ignores (markup, PDF metadata, a `volatile_patterns` token) reads False.
+    A change drops the `.txt` it made stale: it is rewritten from `text`, or removed when
+    `text` is None so that `hash_snapshot` falls back to the new raw bytes. A hash that
+    matches does not touch the `.txt` here, and the raw file is still written if the disk
+    differs; `Fetcher.snapshot` may already have deleted that `.txt` when the bytes differed
+    (then `text` rewrites it, and with `text=None` it stays absent). `None` or "" (nothing
+    recorded) changes nothing: `fresh` is judged from the disk, exactly as before. Anything
+    that is not 64 lowercase hex digits raises `ValueError` before anything is written, and
+    so does a value that is not `content_hash` but the plain sha256 of the new bytes or the
+    `source_sha256` of the `text` given: those would read as a change when nothing changed.
     The `.txt` is written when the raw bytes are fresh or no `.txt` exists yet -- the
     committed text is what `hash_snapshot` reads, deliberately never re-derived on a later
     run whose extractor may differ.

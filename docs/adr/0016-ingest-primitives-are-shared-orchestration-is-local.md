@@ -90,14 +90,23 @@ written the new bytes there (`Fetcher.snapshot`, a corpus's own fetch hook) and 
 is kept, so the one function the ADR names as owning `fresh` reported False after a changed-bytes
 re-fetch and True on every run of a corpus that keeps no raw files.
 
-`record_snapshot(..., previous_sha256=)` takes the detector hash (`content_hash`, the manifest's
-`sha256`) of the bytes the caller held before the fetch. When given, `fresh` is "the new bytes hash
-differently", whatever is on disk, and a change drops the `.txt` it made stale (rewritten from `text`,
-or removed when there is none). Omitted, nothing changes. `Fetcher.snapshot` returns a result that
-still unpacks as `(body, fresh)` and also carries `previous_sha256` for the caller to pass on.
+`record_snapshot(..., previous_content_hash=)` takes the detector hash (`content_hash`, the manifest's
+`sha256`) of the bytes the caller held before the fetch. When given, `fresh` follows that hash and not
+the bytes: it is "the new bytes hash differently", whatever is on disk, so a change the detector hash
+ignores (markup, a volatile token) reads False. A change drops the `.txt` it made stale (rewritten from
+`text`, or removed when there is none); a match leaves a `.txt` alone, though `Fetcher.snapshot` may
+already have deleted it when the bytes differed. Omitted, nothing changes. A value that is the plain
+sha256 of the new bytes or the `source_sha256` of the text given raises rather than reading as a
+change, since that would advance `retrieved` on unchanged documents. `Fetcher.snapshot` returns a
+result that still unpacks as `(body, fresh)` and also carries `previous_content_hash` for the caller to
+pass on.
+
+The manifest `sha256` is what the caller held only if nothing moved it after the last ingest. A baseline
+seeded by `corpus-detect-changes` or replaced by `--record-baseline=refresh` already equals the new
+bytes, so a real change reads as unchanged; such a source is re-ingested once without the argument.
 
 Chosen over a `fetched=` flag: a flag says bytes arrived, not that they changed, so a caller passing it
 after every re-fetch would advance `retrieved` on unchanged documents with nothing to fail, and a corpus
 that keeps no raw files would have to do the comparison itself to compute it. A hash is something such a
 corpus already stores. The Fetcher-side deletion from #236 stays: it is what protects a caller that does
-not adopt the argument, and it is harmless to one that does (the `.txt` is rewritten either way).
+not adopt the argument, and it is harmless to one that does (a `text` it passes rewrites the `.txt` either way).

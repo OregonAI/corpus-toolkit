@@ -1491,49 +1491,77 @@ must install the extra; without it the import fails with a message naming `corpu
 
 ### Unreleased — tell `record_snapshot` what you held before the fetch (corpus-toolkit#241)
 
-`record_snapshot(config, sid, raw, fmt, text, previous_sha256=...)` is new and optional. Give it the
-`content_hash` of the bytes you held before this fetch (the `sha256` in your source manifest, or
-`Snapshot.content_hash` from the last record) and `fresh` is True exactly when the new bytes hash
-differently, whatever is on disk; a change also drops the `.txt` it made stale. It must be that
-hash, not the file's plain sha256 and not the document's `source_sha256`: for a page or PDF those are
-different values and every run would read as changed. A malformed value raises `ValueError`.
+`record_snapshot(config, sid, raw, fmt, text, previous_content_hash=...)` is new and optional. Give it
+the `content_hash` of the bytes you held before this fetch (the `sha256` in your source manifest, or
+`Snapshot.content_hash` from the last record) and `fresh` follows that hash, not the bytes: it is True
+exactly when the new bytes' `content_hash` differs, whatever is on disk. A change the detector hash
+ignores (markup, PDF metadata, a `volatile_patterns` token) therefore reads False. A change also drops
+the `.txt` it made stale. It must be that hash. The file's plain sha256 and the `source_sha256` of the
+`text` you pass are different values for a page or PDF, so they raise `ValueError` naming the kind;
+anything not 64 lowercase hex digits raises too. (`content_hash` is `corpus_toolkit.repo.content_hash`.)
 
-**What happens if you do nothing:** nothing. Without the argument `fresh` is judged from the disk, as
-before, and #236's deletion in `Fetcher.snapshot` still applies. You keep the faults below.
+**What happens if you do nothing:** nothing changes. Without the argument `fresh` is judged from the
+disk, as before, and #236's deletion in `Fetcher.snapshot` still applies. That is also the fault: after
+a changed-bytes re-fetch through the Fetcher `fresh` is False, and `retrieved` and anything written only
+when fresh stay behind. A caller that hands bytes straight to `record_snapshot` with no raw file on disk
+saw `fresh` True on every run; through the Fetcher, which writes the raw file first, it saw False.
 
-**Shape A, you re-fetch through `Fetcher.snapshot` with the raw file kept on disk.** Keep the result
-and pass its hash on:
+**One line for every shape.** Take the hash from the Fetcher's result when there is one, else from your
+manifest:
+
+    previous = getattr(got, "previous_content_hash", None) or src.get("sha256") or None
+    snap = record_snapshot(config, sid, raw, fmt, text, previous_content_hash=previous)
+
+`getattr` because a corpus's own fetch hook may return a plain `(raw, fresh)` tuple, which has no such
+attribute; `or src.get("sha256")` because a hash-only corpus has no `dest` on disk before the fetch, so
+the Fetcher's value is None and the manifest is the only record. `or None` turns an empty `''` baseline
+into "nothing recorded". With nothing recorded, `record_snapshot` judges from the disk. After a FIRST
+fetch through the Fetcher that disk already holds the new bytes, so `snap.fresh` is False; the
+Fetcher's own `fresh` (True on any fetch that ran) is the one to read for a first fetch.
+
+**Shape A, you re-fetch through `Fetcher.snapshot` with the raw file kept on disk.**
 
     got = fetcher.snapshot(url, dest, refetch=refetch)     # still unpacks as (raw, fresh)
     raw, fetched = got
-    snap = record_snapshot(config, sid, raw, fmt, text, previous_sha256=got.previous_sha256)
 
-`got.previous_sha256` is None when no `dest` was on disk, which is today's behaviour, not "unchanged".
-It is taken with the format of `dest`'s extension; if you record under a sniffed format, name `dest`
-with it. Read `snap.fresh` (not the Fetcher's `fresh`, which is True after any re-fetch) for `retrieved`
-and for sidecars written only when fresh.
+and pass `got.previous_content_hash` as above. It is None when no `dest` was on disk. It is taken with
+the format of `dest`'s extension; if you record under a sniffed format, name `dest` with it. Read
+`snap.fresh` for `retrieved` and for sidecars written only when fresh. On a change that moves the bytes
+but not the detector hash (markup only) `snap.fresh` is False; the Fetcher has already deleted the old
+`.txt`, so a `text` you pass is written anyway, and with `text=None` none is left and `hash_snapshot`
+reads the new raw bytes.
 
-**Shape B, a hash-only corpus: committed `.txt`, recorded hash, no raw file.** Read the baseline from
-your manifest before fetching and pass it; `Fetcher.snapshot` has nothing to compare, so its value is None:
-
-    previous = src.get("sha256") or None       # the group-file entry for this source
-    snap = record_snapshot(config, sid, raw, fmt, text, previous_sha256=previous)
-
-Unchanged bytes now give `fresh=False` and keep the committed text, where a missing raw file gave True
-on every run; changed bytes give True and the new text. A source with no recorded baseline is judged
-from the disk as before. A private "if fresh: delete the `.txt`" step is then redundant for that source.
+**Shape B, a hash-only corpus: committed `.txt`, recorded hash, no raw file.** The line above gives the
+manifest value, since `Fetcher.snapshot` has nothing to compare. Unchanged bytes give `fresh=False` and
+keep the committed text, where a missing raw file gave True on every run when bytes went straight to
+`record_snapshot`; changed bytes give True and the new text. A source with no recorded baseline is
+judged from the disk as before. A private "if fresh: delete the `.txt`" step is then redundant for that
+source.
 
 **Shape C, a hook that writes the raw file itself.** Take the hash before the hook runs (the manifest
-value as in B, or `content_hash(old_bytes, fmt, config.volatile_patterns)` if the old file is on disk)
-and pass it to the `record_snapshot` call that follows the hook. The hook needs no change.
+value as in B, or `corpus_toolkit.repo.content_hash(old_bytes, fmt, volatile_patterns)` with the corpus's
+`volatile_patterns`, if the old file is on disk) and pass it to the `record_snapshot` call that follows
+the hook. The hook needs no change. On a markup-only change `fresh` is False and the existing `.txt` is
+not rewritten, so the raw file holds the new bytes while the `.txt` stays derived from the old ones. A
+check that re-derives text from raw can then disagree, and `source_sha256` hashes the old text.
 
-**Finding documents whose `retrieved` did not advance in the past.** It cannot be detected from the
-repository alone: the old and the new text both agree with their own `source_sha256`, and `retrieved` is
-a date that nothing records the cause of. Two things can narrow it. A corpus that keeps raw files can
-re-derive text and diff it against the committed `.txt` (see the #236 entry below). Any corpus can
-compare each manifest `sha256` against a fresh `content_hash` of the live source (`corpus-detect-changes`
-reports exactly that); a source it reports changed whose document's `retrieved` is older than the
-change is a candidate, to be re-ingested with `previous_sha256` set.
+**Limit: a baseline that was moved without an ingest.** The manifest `sha256` is what you held only if
+nothing moved it after the last ingest. `corpus-detect-changes` seeds an empty baseline on every run
+(the reusable workflow opens a `chore/drift` PR for it), and `corpus-detect-changes --record-baseline=refresh` replaces a
+recorded one, as the step after adding `volatile_patterns` does. The baseline then already equals the
+new bytes, so a real change reads as unchanged, `fresh` is False and the stale `.txt` and old
+`retrieved` stay. A source whose baseline was seeded or refreshed since its last ingest must be
+re-ingested once WITHOUT `previous_content_hash`, and where a raw file is kept with its `.txt` deleted
+first, so the text and the baseline agree again. This is no worse than before the argument existed.
+
+**Finding documents whose `retrieved` did not advance in the past.** Where raw files, `.txt` files or
+manifest lines are committed, a git log date for them later than the document's `retrieved` marks a
+candidate: `git log -1 --format=%cs -- <snapshot_dir>/<id>.<fmt>` (or the `.txt`, or the file holding
+the manifest line). It misses a change made in the same commit as the document. Otherwise it cannot be
+detected: the old and the new text both agree with their own `source_sha256`, and nothing records why
+`retrieved` is the date it is. A corpus that keeps raw files can also re-derive text and diff it against
+the committed `.txt` (see the #236 entry below), and `corpus-detect-changes` reports a source whose live
+content no longer matches its manifest `sha256`. Re-ingest a candidate with the argument set.
 
 ### Unreleased — a re-fetch drops the stale extracted `.txt` (corpus-toolkit#236)
 
