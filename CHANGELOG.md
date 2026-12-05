@@ -4,6 +4,8 @@ Release notes for `corpus-toolkit`, the shared platform every OregonAI corpus pi
 
 ## Unreleased
 
+## v1.40.0 — 2026-12-05
+
 ### Added — `record_snapshot(..., previous_content_hash=)`: `fresh` and the stale `.txt` judged from what the caller held before the fetch (corpus-toolkit#241)
 
 After a changed-bytes re-fetch through `Fetcher.snapshot`, `record_snapshot(...).fresh` was False,
