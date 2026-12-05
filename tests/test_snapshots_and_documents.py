@@ -241,3 +241,53 @@ def test_render_document_is_pure_and_dates_become_quoted_strings():
     assert "retrieved: '2026-09-04'\n" in text
     assert text.endswith("---\n\nb\n")
     assert yaml.safe_load(text.split("---")[1])["retrieved"] == "2026-09-04"
+
+
+# ------------------------------------------- re-fetch then record (corpus-toolkit#236) ------
+
+def _fetcher(bodies):
+    import httpx
+    from corpus_toolkit.sources.fetch import Fetcher
+    it = iter(bodies)
+    return Fetcher(transport=httpx.MockTransport(lambda req: httpx.Response(200, content=next(it))),
+                   sleep=lambda s: None, min_interval=0, log=lambda m: None)
+
+
+def test_refetch_of_changed_bytes_leaves_text_and_source_sha256_describing_the_new_bytes(corpus):
+    from corpus_toolkit.repo import normalize_ws
+    import hashlib
+    html_b = HTML_A.replace(b"Rule A", b"Rule B")
+    f = _fetcher([HTML_A, html_b])
+    dest = corpus.snapshot_dir / "rule-a.html"
+    url = "https://example.gov/a"
+    body, _ = f.snapshot(url, dest)
+    snapshots.record_snapshot(corpus, "rule-a", body, "html", "Rule A text. " * 40)
+    new_text = "Rule B text. " * 40
+    body, fresh = f.snapshot(url, dest, refetch=True)
+    assert body == html_b and fresh is True
+    snap = snapshots.record_snapshot(corpus, "rule-a", body, "html", new_text)
+    assert snap.text_path.read_text() == new_text
+    assert snap.sha256 == hashlib.sha256(normalize_ws(new_text).encode()).hexdigest()
+
+
+def test_refetch_of_changed_bytes_with_no_new_text_does_not_hash_the_old_text(corpus):
+    import hashlib
+    html_b = HTML_A.replace(b"Rule A", b"Rule B")
+    f = _fetcher([HTML_A, html_b])
+    dest = corpus.snapshot_dir / "rule-a.html"
+    body, _ = f.snapshot("https://example.gov/a", dest)
+    snapshots.record_snapshot(corpus, "rule-a", body, "html", "Rule A text. " * 40)
+    body, _ = f.snapshot("https://example.gov/a", dest, refetch=True)
+    snap = snapshots.record_snapshot(corpus, "rule-a", body, "html")
+    assert not (corpus.snapshot_dir / "rule-a.txt").exists()
+    assert snap.sha256 == hashlib.sha256(html_b).hexdigest()
+
+
+def test_refetch_of_identical_bytes_keeps_the_committed_text(corpus):
+    f = _fetcher([HTML_A, HTML_A])
+    dest = corpus.snapshot_dir / "rule-a.html"
+    body, _ = f.snapshot("https://example.gov/a", dest)
+    snapshots.record_snapshot(corpus, "rule-a", body, "html", "first extraction " * 20)
+    body, _ = f.snapshot("https://example.gov/a", dest, refetch=True)
+    snap = snapshots.record_snapshot(corpus, "rule-a", body, "html", "other extractor " * 20)
+    assert snap.text_path.read_text().startswith("first extraction")

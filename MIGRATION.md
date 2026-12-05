@@ -1488,3 +1488,17 @@ snapshots: 18 of 18 identical, so no document needs re-deriving. Any CI job that
 must install the extra; without it the import fails with a message naming `corpus-toolkit[xlsx]`.
 `fetch.UNSUPPORTED` and `content_hash` are unchanged: a corpus that reads workbooks already subtracts
 `xlsx` from `UNSUPPORTED` itself, and a workbook's drift hash is still its raw bytes (ADR-0020 point 4).
+
+### Unreleased — a re-fetch drops the stale extracted `.txt` (corpus-toolkit#236)
+
+`Fetcher.snapshot(url, dest, refetch=True)` now deletes `<id>.txt` beside `dest` when it replaces
+`dest` with different bytes. A corpus that re-fetches and then calls `record_snapshot(config, sid,
+body, fmt, text)` gets the new text written and a `source_sha256` that covers it. Nothing to change
+in an ingester; a private "delete the stale `.txt`" workaround can go.
+
+**Nothing self-heals.** A `.txt` that is already stale stays stale until its source is re-fetched
+with changed bytes or the file is removed by hand. Check yours: for each document, the frontmatter
+`source_sha256` should equal `hash_snapshot(id, fmt, snapshot_dir)`, which is what
+`corpus-validate-provenance` compares. A mismatch means re-ingest that source (delete its `.txt`, then
+run the ingester). Also note: after such a re-fetch `record_snapshot(...).fresh` is False because the
+fetcher already wrote the bytes; take `retrieved` from the `fresh` that `Fetcher.snapshot` returned.

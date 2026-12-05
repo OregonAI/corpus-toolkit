@@ -547,6 +547,10 @@ class Fetcher:
     def snapshot(self, url: str, dest: pathlib.Path, refetch: bool = False) -> tuple[bytes, bool]:
         """Fetch to `dest` unless it already exists. Returns (bytes, fresh).
 
+        A `refetch` that replaces `dest` with different bytes also removes the sibling
+        `<stem>.txt` extracted from the old ones, so the next `record_snapshot` writes the
+        new text (or, given none, hashes the new raw bytes) instead of keeping stale text.
+
         `fresh` is what `snapshots.retrieved_date` needs to decide whether `retrieved` may
         advance. Getting this wrong is not cosmetic: stamping the wall clock on a cached run
         moved `retrieved` forward every time an ingester ran, so the older a snapshot got,
@@ -558,5 +562,12 @@ class Fetcher:
             return dest.read_bytes(), False
         got = self.get(url)
         dest.parent.mkdir(parents=True, exist_ok=True)
+        # The extracted `<id>.txt` beside `dest` was derived from the bytes about to be
+        # replaced. `record_snapshot` keeps a committed `.txt` whenever the raw bytes on disk
+        # equal the ones it is given, and after this write they always do, so a stale `.txt`
+        # would survive and `source_sha256` would hash the old text (corpus-toolkit#236).
+        # Identical bytes keep their `.txt`: nothing it was derived from changed.
+        if dest.is_file() and dest.read_bytes() != got.body and dest.suffix != ".txt":
+            dest.with_suffix(".txt").unlink(missing_ok=True)
         dest.write_bytes(got.body)
         return got.body, True

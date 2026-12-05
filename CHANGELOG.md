@@ -4,6 +4,18 @@ Release notes for `corpus-toolkit`, the shared platform every OregonAI corpus pi
 
 ## Unreleased
 
+### Fixed — `Fetcher.snapshot(refetch=True)` no longer leaves the old extracted `.txt` behind (corpus-toolkit#236)
+
+A re-fetch wrote the new raw bytes to `<id>.<fmt>` before `record_snapshot` compared them, so
+`record_snapshot` saw "unchanged" and kept the committed `<id>.txt`; the document got the new
+text while `source_sha256` (`hash_snapshot`, which reads the `.txt`) hashed the old one.
+Reproduced with a changed second response through a real `Fetcher` and `record_snapshot`.
+`Fetcher.snapshot` now deletes the sibling `<id>.txt` when it replaces `dest` with different
+bytes; identical bytes keep it. Nothing else changes. A `.txt` already stale in a corpus is not
+repaired: see MIGRATION.md. Not changed: after such a refetch `record_snapshot(...).fresh` is
+False (the bytes already match the disk), so a caller deriving `retrieved` from it does not
+advance; use the `fresh` that `Fetcher.snapshot` returned.
+
 ### Added — `corpus_toolkit.xlsx_to_text`, a shared Excel (.xlsx) reader (corpus-toolkit#239)
 
 `states-career-technical-education` carried a reviewed Excel reader (checked over 18 real
