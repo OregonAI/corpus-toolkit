@@ -68,7 +68,9 @@ def record_snapshot(config, source_id: str, raw: bytes, fmt: str, text: str | No
     that is not 64 lowercase hex digits raises `ValueError` before anything is written. A
     well-formed hash is otherwise never refused: the plain sha256 of the bytes and the
     `source_sha256` of the text are both what a genuine `content_hash` can equal (a raw-hashed
-    format or an extraction under 200 characters; HTML or PDF text that normalises the same),
+    format or an extraction under 200 characters, most commonly `volatile_patterns` added for a
+    page whose text is under 200 characters, since the fallback hashes the pattern-normalised
+    bytes; HTML or PDF text that normalises the same),
     so no check on kind can tell a mistake from a valid value (corpus-toolkit#246). Passing
     the wrong kind reads as a change; that is the caller's to avoid.
     The `.txt` is written when the raw bytes are fresh or no `.txt` exists yet -- the

@@ -443,16 +443,21 @@ def test_a_previous_hash_equal_to_the_text_hash_is_a_change_not_an_error(corpus)
     assert snap.fresh is True
 
 
-def test_a_previous_hash_equal_to_the_plain_sha256_of_the_new_bytes_can_be_genuine(corpus):
-    # corpus-toolkit#246. The plain-sha256 candidate is reachable on valid input: the baseline
-    # was recorded under a raw-hashed format (or the extraction was under 200 characters), and
-    # the same bytes now hash over their text. The previous value is genuine, it differs from the
-    # new content_hash, and it equals the new bytes' plain sha256.
+def test_a_short_page_with_a_volatile_pattern_added_has_a_genuine_plain_sha256_baseline(corpus):
+    # corpus-toolkit#246. The commonest route to the plain-sha256 coincidence: a viewer-shell page
+    # whose text is under 200 characters hashes its (pattern-normalised) bytes. Recorded before the
+    # corpus declared any pattern, the baseline is the plain sha256 of the bytes; after a pattern is
+    # added the same bytes hash differently, the baseline is still genuine, and it equals the plain
+    # sha256 of the new bytes. That is a change, not an error.
+    import dataclasses
     import hashlib
-    plain = hashlib.sha256(HTML_A).hexdigest()
-    assert content_hash(HTML_A, "json") == plain
-    assert content_hash(HTML_A, "html") != plain
-    snap = snapshots.record_snapshot(corpus, "rule-a", HTML_A, "html", OLD_TEXT,
+    import re
+    raw = b'<html><body><input name="__VIEWSTATE" value="abc123XYZ"><p>Viewer loading</p></body></html>'
+    plain = hashlib.sha256(raw).hexdigest()
+    assert content_hash(raw, "html", ()) == plain                    # genuine under the old config
+    cfg = dataclasses.replace(corpus, volatile_patterns=[re.compile(rb'value="[A-Za-z0-9]+"')])
+    assert content_hash(raw, "html", cfg.volatile_patterns) != plain
+    snap = snapshots.record_snapshot(cfg, "rule-a", raw, "html", "Viewer loading",
                                      previous_content_hash=plain)
     assert snap.fresh is True
 
