@@ -4,6 +4,28 @@ Release notes for `corpus-toolkit`, the shared platform every OregonAI corpus pi
 
 ## Unreleased
 
+### Fixed — `Fetcher.snapshot(refetch=True)` no longer leaves the old extracted `.txt` behind (corpus-toolkit#236)
+
+A re-fetch wrote the new raw bytes to `<id>.<fmt>` before `record_snapshot` compared them, so
+`record_snapshot` saw "unchanged" and kept the committed `<id>.txt`; the document got the new
+text while `source_sha256` (`hash_snapshot`, which reads the `.txt`) hashed the old one.
+Reproduced with a changed second response through a real `Fetcher` and `record_snapshot`.
+`Fetcher.snapshot` now deletes the sibling `<id>.txt` when it replaces an existing `dest` with
+different bytes; identical bytes keep it, and with no `dest` on disk nothing is deleted.
+
+**What this covers, and what it does not.** It covers a caller that re-fetches through
+`Fetcher.snapshot` with the previous raw file still on disk. It does not cover a corpus that
+keeps no raw files on disk (hash-only snapshots, or a fresh checkout): the Fetcher sees no
+previous bytes, so a committed `.txt` stays. It does not cover a corpus whose own fetch hook
+writes the raw file itself and never calls `Fetcher.snapshot`. Both must keep dropping
+`<id>.txt` themselves when their fetch was fresh and the bytes changed.
+
+Not fixed, tracked in #241: after a changed-bytes re-fetch through
+`Fetcher.snapshot`, `record_snapshot(...).fresh` is False (the bytes already match the disk), and
+ADR-0016 makes that flag the one that may advance `retrieved`. A caller that takes `retrieved`
+from it does not advance it, and anything keyed on it (for example a sidecar written only when
+fresh) is not rewritten. This change does not alter that flag or the ADR.
+
 ### Added — `corpus_toolkit.xlsx_to_text`, a shared Excel (.xlsx) reader (corpus-toolkit#239)
 
 `states-career-technical-education` carried a reviewed Excel reader (checked over 18 real

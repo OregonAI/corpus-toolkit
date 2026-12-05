@@ -1488,3 +1488,35 @@ snapshots: 18 of 18 identical, so no document needs re-deriving. Any CI job that
 must install the extra; without it the import fails with a message naming `corpus-toolkit[xlsx]`.
 `fetch.UNSUPPORTED` and `content_hash` are unchanged: a corpus that reads workbooks already subtracts
 `xlsx` from `UNSUPPORTED` itself, and a workbook's drift hash is still its raw bytes (ADR-0020 point 4).
+
+### Unreleased — a re-fetch drops the stale extracted `.txt` (corpus-toolkit#236)
+
+`Fetcher.snapshot(url, dest, refetch=True)` now deletes `<id>.txt` beside `dest` when it replaces
+an existing `dest` with different bytes. A corpus that re-fetches this way and then calls
+`record_snapshot(config, sid, body, fmt, text)` gets the new text written and a `source_sha256`
+that covers it.
+
+**Who this covers.** Only a caller that re-fetches through `Fetcher.snapshot` with the previous raw
+file on disk. Two shapes are not covered, and nothing changes for them:
+
+- A corpus that does not keep raw files on disk (hash-only snapshots, or any fresh checkout or CI
+  run). With no previous `dest` the Fetcher cannot see that the bytes changed, so it deletes
+  nothing. Keep dropping `<id>.txt` yourself when the fetch was fresh and the bytes changed.
+- A corpus whose own fetch hook writes the raw file and never calls `Fetcher.snapshot`. Same rule.
+
+No ingester has to change, and no workaround is made unnecessary by this release.
+
+**Nothing self-heals.** A `.txt` that is already stale stays stale until its source is re-fetched
+with changed bytes (in the covered shape) or the file is removed by hand. To check a corpus that
+keeps raw files: re-derive the text from each raw file with the corpus's own extractor and diff it
+against the committed `<id>.txt`; a difference means re-ingest that source (delete its `.txt`, then
+run the ingester). `source_sha256` against `hash_snapshot(...)` cannot find this, because a stale
+`.txt` and the `source_sha256` recorded from it agree with each other. `corpus-verify-provenance`
+checks that each full-text line of a verbatim document appears, in order, in the snapshot text; it
+catches added or changed lines but not lines deleted from the source. A hash-only corpus has no raw
+files to re-derive from and must re-fetch to measure.
+
+**Also not changed**, tracked in #241: after such a re-fetch `record_snapshot(...).fresh`
+is False because the fetcher already wrote the bytes. ADR-0016 keeps that flag as the one that may
+advance `retrieved`, so a caller that takes `retrieved` from it, or writes a sidecar only when it is
+true, is unaffected by this fix and still sees False.
