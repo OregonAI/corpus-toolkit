@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
-"""Merge a propagate-pin bump PR once its own checks have passed (ADR-0014, amended).
+"""Merge a bot-opened PR once its own checks have passed (ADR-0014 and ADR-0015, amended).
 
-  python3 merge_pin_pr.py --repo OregonAI/corpus-chat --branch toolkit-pin-v1.40.1 \\
+Two callers: propagate-pin (the serving-pin bump PR) and detect-upstream-changes (the
+`chore/drift` PR). Both force-push a branch, open or update its PR, then call this once.
+
+  python3 merge_gated_pr.py --repo OregonAI/corpus-chat --branch toolkit-pin-v1.40.1 \\
       --expect-sha <the commit this run pushed>
 
+The wording defaults to the pin caller's; the drift caller passes `--subject "drift PR"
+--token DRIFT_BOT_TOKEN --grant-hint "..."` so a message names what it is about.
+
 Where a repo allows auto-merge and protects `main`, GitHub merges the PR on green and this
-script is done after one call. Where it cannot (private repos on the current plan), THIS
+script is done after one call. Where it cannot (private repos on the current plan, or a PR no rule protects), THIS
 SCRIPT is the gate: it reads the PR's checks and squash-merges only if every one passed.
 
 WHY NOT `gh pr merge --auto` AND `gh pr checks --watch`. Both go through GraphQL
@@ -26,6 +32,10 @@ green says nothing about the rest. The merge is pinned to the head commit that w
 merged: its head must be `--expect-sha` (the commit the workflow pushed) and its base the
 repository's default branch; anything else is left open for a human.
 A check that cannot be READ fails the leg and merges nothing.
+
+An UPDATED PR (the branch already had an open PR, which the force-push moved): GitHub may
+show the old head for a moment, so a head that is not `--expect-sha` is re-read for up to
+`--head-wait` seconds before the PR is called foreign. The merge stays pinned to the commit.
 
 PERMISSIONS the token needs on the target repo (fine-grained PAT): Contents and Pull
 requests read/write (already required), plus Checks: Read and Commit statuses: Read, and
@@ -101,18 +111,24 @@ def classify(runs: list[dict], statuses: list[dict]) -> str:
     return "pending" if pending else "green"
 
 
-def _unreadable(repo: str, endpoint: str, err: ApiError) -> str:
+PIN_GRANT = "(scripts/provision-pin-token.sh)"
+
+
+def _unreadable(repo: str, endpoint: str, err: ApiError, token: str = "pin token",
+                grant_hint: str = PIN_GRANT) -> str:
     return (
-        f"::error::{repo}: could not read the PR's checks ({endpoint}: {err}). The pin token "
+        f"::error::{repo}: could not read the PR's checks ({endpoint}: {err}). The {token} "
         f"needs 'Checks: Read' and 'Commit statuses: Read' on {repo}, and {repo} in the token's "
         "repository list (Repository access: only select repositories). GitHub answers 404, "
         "not 403, for a private repo outside the list. Nothing was merged; grant the access "
-        "(scripts/provision-pin-token.sh) and re-run this leg, or merge the PR by hand."
+        f"{grant_hint} and re-run, or merge the PR by hand."
     )
 
 
 def run(gh, repo: str, branch: str, *, expect_sha: str, register_wait: float = 120, watch_timeout: float = 900,
-        interval: float = 20, sleep=time.sleep, clock=time.monotonic) -> int:
+        interval: float = 20, sleep=time.sleep, clock=time.monotonic, subject: str = "bump",
+        token: str = "pin token", grant_hint: str = PIN_GRANT, head_wait: float = 30,
+        head_interval: float = 5) -> int:
     """0 = merged, auto-merge requested, or left open for a human on purpose; 1 = the leg fails."""
     owner = repo.split("/")[0]
 
@@ -129,13 +145,25 @@ def run(gh, repo: str, branch: str, *, expect_sha: str, register_wait: float = 1
         print(f"::error::{repo}: no open PR for {branch}")
         return 1
     number, sha = pr["number"], pr["head"]["sha"]
+    head_start = clock()
+    while sha != expect_sha and clock() - head_start < head_wait:
+        sleep(head_interval)
+        try:
+            pr = find_pr()
+        except ApiError as e:
+            print(f"::error::{repo}: could not look up the PR for {branch}: {e}")
+            return 1
+        if pr is None:
+            print(f"::warning::{repo}: PR #{number} is no longer open — nothing merged")
+            return 0
+        number, sha = pr["number"], pr["head"]["sha"]
     try:
         default_branch = gh.get(f"repos/{repo}")["default_branch"]
     except ApiError as e:
         print(f"::error::{repo}: could not read the repository's default branch: {e}")
         return 1
     if sha != expect_sha or pr["base"]["ref"] != default_branch:
-        print(f"::warning::{repo}: PR #{number} is not the bump this run pushed (head {sha[:9]}, "
+        print(f"::warning::{repo}: PR #{number} is not the {subject} this run pushed (head {sha[:9]}, "
               f"expected {expect_sha[:9]}; base {pr['base']['ref']}, default branch {default_branch}) "
               "— not merging; PR left open")
         return 0
@@ -166,7 +194,7 @@ def run(gh, repo: str, branch: str, *, expect_sha: str, register_wait: float = 1
             status = gh.get(f"repos/{repo}/commits/{sha}/status?per_page=100")
         except ApiError as e:
             if e.status in (401, 403, 404) and endpoint != "pulls":
-                print(_unreadable(repo, endpoint, e))
+                print(_unreadable(repo, endpoint, e, token, grant_hint))
             else:
                 print(f"::error::{repo}: reading the PR's checks failed ({endpoint}: {e}); nothing merged")
             return 1
@@ -185,7 +213,7 @@ def run(gh, repo: str, branch: str, *, expect_sha: str, register_wait: float = 1
             break
         waited = clock() - start
         if not seen_any and waited >= register_wait:
-            print(f"::warning::{repo}: PR #{number} has no checks, so nothing proves the bump — merge by hand")
+            print(f"::warning::{repo}: PR #{number} has no checks, so nothing proves the {subject} — merge by hand")
             return 0
         if seen_any and waited >= watch_timeout:
             print(f"::warning::{repo}: checks did not finish in {int(watch_timeout)}s — PR #{number} left open")
@@ -211,12 +239,17 @@ def main(argv=None) -> int:
     ap.add_argument("--branch", required=True)
     ap.add_argument("--expect-sha", required=True,
                     help="the commit this run pushed; any other PR head is left open")
+    ap.add_argument("--subject", default="bump", help="what the PR is, for messages (default: bump)")
+    ap.add_argument("--token", default="pin token", help="name of the token, for the permission message")
+    ap.add_argument("--grant-hint", default=PIN_GRANT, help="where the grant is made, for the permission message")
+    ap.add_argument("--head-wait", type=float, default=30)
     ap.add_argument("--register-wait", type=float, default=120)
     ap.add_argument("--watch-timeout", type=float, default=900)
     ap.add_argument("--interval", type=float, default=20)
     a = ap.parse_args(argv)
     return run(Gh(), a.repo, a.branch, expect_sha=a.expect_sha, register_wait=a.register_wait,
-               watch_timeout=a.watch_timeout, interval=a.interval)
+               watch_timeout=a.watch_timeout, interval=a.interval, subject=a.subject, token=a.token,
+               grant_hint=a.grant_hint, head_wait=a.head_wait)
 
 
 if __name__ == "__main__":

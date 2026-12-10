@@ -1,7 +1,7 @@
 """A private repo's green bump PR is merged by the workflow itself, gated on its own checks
 (ADR-0014, amended; corpus-toolkit#245).
 
-Seam: `merge_pin_pr.run(gh, repo, branch, ...)`, with a fake `gh` that stands in for the
+Seam: `merge_gated_pr.run(gh, repo, branch, ...)`, with a fake `gh` that stands in for the
 GitHub REST endpoints and the two writes (enable auto-merge, squash-merge). What it catches:
 the merge decision (green merges; pending, red or no checks never do) and the error text on a
 permission failure. What it does not catch: that the real token has the permissions the
@@ -18,8 +18,8 @@ import pathlib
 import pytest
 
 _spec = importlib.util.spec_from_file_location(
-    "merge_pin_pr",
-    pathlib.Path(__file__).resolve().parent.parent / ".github" / "scripts" / "merge_pin_pr.py")
+    "merge_gated_pr",
+    pathlib.Path(__file__).resolve().parent.parent / ".github" / "scripts" / "merge_gated_pr.py")
 mp = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(mp)
 
@@ -307,6 +307,75 @@ def test_a_pr_not_based_on_the_default_branch_is_left_open(capsys):
     assert gh.merged == [] and gh.auto_calls == []
     out = capsys.readouterr().out
     assert "::warning::" in out and "default branch" in out and "left open" in out
+
+
+# --- The drift workflow's use of the same gate (corpus-toolkit#249) ---------------------------
+# Seam: the same `run()`, with the labels a second caller supplies, and a PR head that GitHub
+# has not yet moved to the commit this run force-pushed (an EXISTING drift PR being updated).
+
+DRIFT = dict(subject="drift PR", token="DRIFT_BOT_TOKEN", grant_hint="grant them on the org secret's token")
+
+
+def test_the_pin_wording_is_the_default(capsys):
+    gh = FakeGh(auto_merge_error=NO_AUTO, errors={"/check-runs": mp.ApiError(403, "no")})
+    assert go(gh) == 1
+    out = capsys.readouterr().out
+    assert "The pin token needs" in out and "provision-pin-token.sh" in out
+
+
+def test_unreadable_checks_name_the_callers_token_and_grant(capsys):
+    gh = FakeGh(auto_merge_error=NO_AUTO, errors={"/check-runs": mp.ApiError(404, "Not Found")})
+    assert go(gh, **DRIFT) == 1 and gh.merged == []
+    out = capsys.readouterr().out
+    assert "The DRIFT_BOT_TOKEN needs" in out and "Checks: Read" in out and "Commit statuses: Read" in out
+    assert "pin token" not in out and "provision-pin-token" not in out
+    assert "org secret" in out
+
+
+def test_a_drift_pr_with_no_checks_is_left_open_and_says_what_it_is(capsys):
+    gh = FakeGh(auto_merge_error=NO_AUTO)
+    assert go(gh, **DRIFT) == 0 and gh.merged == []
+    out = capsys.readouterr().out
+    assert "::warning::" in out and "nothing proves the drift PR" in out and "#31" in out
+
+
+def test_a_foreign_head_is_called_by_the_callers_subject(capsys):
+    gh = FakeGh(runs=[[cr()]], sha="c" * 40)
+    assert go(gh, head_wait=0, **DRIFT) == 0 and gh.merged == [] and gh.auto_calls == []
+    assert "is not the drift PR this run pushed" in capsys.readouterr().out
+
+
+class LaggingGh(FakeGh):
+    """The PR still shows its old head for the first `lag` lookups after a force-push."""
+
+    def __init__(self, lag, **kw):
+        super().__init__(**kw)
+        self.lag, self.lookups = lag, 0
+
+    def get(self, path):
+        if "/pulls?" in path and "state=open" in path:
+            self.lookups += 1
+            return [self.pr("b" * 40 if self.lookups <= self.lag else self.sha)]
+        return super().get(path)
+
+
+def test_an_updated_pr_whose_head_lags_the_push_is_waited_for_not_abandoned():
+    gh = LaggingGh(2, auto_merge_error=NO_AUTO, runs=[[cr()]])
+    assert go(gh, head_wait=30, head_interval=5, **DRIFT) == 0
+    assert gh.merged == [("OregonAI/corpus-chat", 31, SHA)]
+
+
+def test_a_head_that_never_catches_up_is_left_open(capsys):
+    gh = LaggingGh(10**6, auto_merge_error=NO_AUTO, runs=[[cr()]])
+    assert go(gh, head_wait=30, head_interval=5, **DRIFT) == 0
+    assert gh.merged == [] and gh.auto_calls == []
+    assert "is not the drift PR this run pushed" in capsys.readouterr().out
+
+
+def test_a_lagging_head_never_makes_a_foreign_commit_mergeable():
+    """The wait only re-reads; the merge is still pinned to the expected commit."""
+    gh = LaggingGh(0, auto_merge_error=NO_AUTO, runs=[[cr()]], sha="c" * 40)
+    assert go(gh, head_wait=30, head_interval=5, **DRIFT) == 0 and gh.merged == []
 
 
 class _Proc:

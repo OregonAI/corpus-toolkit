@@ -260,6 +260,6 @@ jobs:
           # The gh CLI's own merge and check-watch commands are not used (see the script's
           # docstring): one merges at once when the PR is clean or unstable, the other needs GraphQL.
           # The script merges only the PR whose head is the commit pushed above.
-          python3 ../toolkit/.github/scripts/merge_pin_pr.py \
+          python3 ../toolkit/.github/scripts/merge_gated_pr.py \
             --repo "OregonAI/${{ matrix.repo }}" --branch "$BRANCH" \
             --expect-sha "$PUSHED_SHA"

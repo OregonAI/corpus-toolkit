@@ -12,7 +12,7 @@ own checks read them with `gh pr view --json statusCheckRollup` and `gh pr check
 cannot. The one private leg that "worked" on v1.40.1 (states-career-technical-education) was worse than a
 failure: its bump PR merged 4 seconds after it opened and 10 seconds before its first check started,
 because `gh pr merge --auto` merges at once, without requesting auto-merge, when GitHub reports the PR clean or unstable, which can be the state of a PR whose first check has not started.
-The wait-and-merge logic is now `.github/scripts/merge_pin_pr.py`: auto-merge is requested through the
+The wait-and-merge logic is now `.github/scripts/merge_gated_pr.py`: auto-merge is requested through the
 GraphQL mutation (where "clean status" is an error, not a merge), and otherwise the checks are read from
 the REST check-runs and commit-status endpoints, green must hold on two polls, and the merge is pinned
 to the head that was checked. Only the PR the run pushed is merged: its head must be the pushed commit
@@ -20,6 +20,24 @@ to the head that was checked. Only the PR the run pushed is merged: its head mus
 it cannot read now fails the leg and names what to grant: `Checks: Read` and `Commit statuses: Read` on
 that repo, and the repo in the token's list. REST does not remove the need for those permissions; it makes
 their absence legible. Owner action to take effect: grant them (`scripts/provision-pin-token.sh` lists them).
+
+### Fixed — the drift workflow merges its PR through the same gate and never ahead of its checks (corpus-toolkit#249)
+
+`detect-upstream-changes` ended with two `gh pr merge --auto --squash` calls, the call #245 found merging a
+pin PR 10 seconds before its first check started: gh does not request auto-merge when GitHub reports the PR
+clean or unstable, it merges. A drift PR in a repository without required checks could land with no gate
+having run (no such merge has been observed). The workflow's comment that the request "is declined and the
+PR waits" described what the CLI does not do. Both calls are replaced by one call to
+`.toolkit/.github/scripts/merge_gated_pr.py` (the script from #245, renamed from `merge_pin_pr.py`, which
+`propagate-pin` now calls under the new name with unchanged behaviour), reached through the toolkit checkout
+the reusable workflow already makes, for a created and an updated `chore/drift` PR alike, pinned to the
+commit the run pushed. A drift PR with **no checks** is left open with a warning, as a pin PR is. A PR opened
+with the built-in token (no `DRIFT_BOT_TOKEN`) is left open with the existing warning and is not waited on. The script
+gained `--subject`, `--token` and `--grant-hint` (message wording only) and `--head-wait` (default 30 s): a
+force-pushed, already-open PR may show its old head for a moment, and a head that is not the pushed commit is
+re-read before the PR is called foreign. Owner action to take effect on private corpora: `DRIFT_BOT_TOKEN` needs
+`Checks: Read` and `Commit statuses: Read` on each corpus (the step fails and says so otherwise). The job's own
+`permissions:` block is unchanged on purpose: adding `checks: read` would make a caller whose own permissions omit it fail to start.
 
 ## v1.40.1 — 2026-12-05
 

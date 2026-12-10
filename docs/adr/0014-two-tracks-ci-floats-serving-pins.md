@@ -109,7 +109,7 @@ carry protection on the current plan. Amended 2026-12-04: `propagate-pin` gates 
 itself, waiting for the bump PR's own checks and squash-merging only when every one passed;
 a PR with no checks, or a red or unfinished one, stays open for a human. (v1.39.0 left
 corpus-chat's green bump waiting on a human, which is what this removes.) Amended 2026-12-10 UTC
-(corpus-toolkit#245): the gate reads checks over REST (`.github/scripts/merge_pin_pr.py`), not
+(corpus-toolkit#245): the gate reads checks over REST (`.github/scripts/merge_gated_pr.py`), not
 `gh pr checks`, because the pin token cannot read GraphQL `statusCheckRollup`; it needs `Checks: Read`
 and `Commit statuses: Read` on each private target, and a check it cannot read fails the leg rather than
 merging or skipping. `gh pr merge --auto` is not used: it merges at once, without requesting auto-merge, when GitHub reports a PR clean
