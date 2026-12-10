@@ -117,7 +117,9 @@ def test_propagate_pin_runs_after_the_gate_not_on_the_tag():
 def test_propagate_pin_requests_auto_merge_and_refuses_over_a_stale_pr():
     steps = list(_steps(_load("propagate-pin")))
     runs = "\n".join(str(s.get("run", "")) for s in steps)
-    assert "gh pr merge --auto" in runs
+    assert "merge_gated_pr.py" in runs
+    assert "gh pr merge" not in runs and "gh pr checks" not in runs, \
+        "gh pr merge --auto merges an un-checked clean PR at once; gh pr checks needs statusCheckRollup (#245)"
     assert "toolkit-pin-" in runs and "still has a bump PR open from an earlier release" in runs
 
 
@@ -131,8 +133,62 @@ def test_the_drift_workflow_files_nothing_and_merges_its_own_pr():
     assert job["permissions"].get("pull-requests") == "write"
     runs = "\n".join(str(s.get("run", "")) for s in job["steps"])
     assert "--open-issues" not in runs
-    assert "--group" in runs and 'refs/heads/${BRANCH}' in runs and "gh pr merge --auto" in runs
+    assert "--group" in runs and 'refs/heads/${BRANCH}' in runs and "merge_gated_pr.py" in runs
     assert "DRIFT.md" in runs and "drift-state.json" in runs and "git add -u" in runs
+
+
+def _drift_pr_step():
+    job = _load("detect-upstream-changes")["jobs"]["detect"]
+    return next(s for s in job["steps"] if "drift PR" in s.get("name", ""))
+
+
+def test_the_drift_workflow_never_calls_gh_pr_merge():
+    """#249: `gh pr merge --auto` merges at once, without requesting auto-merge, when GitHub
+    reports the PR clean or unstable, which a PR is in the seconds before its first check
+    starts. The drift PR goes through the same gated script as the pin PR."""
+    text = (WF / "detect-upstream-changes.yml").read_text()
+    assert "gh pr merge" not in text and "gh pr checks" not in text
+    assert "is declined" not in text, "the comment must not describe what the CLI does not do"
+
+
+def test_the_drift_pr_is_merged_through_the_gated_script_from_the_toolkit_checkout():
+    """The reusable workflow has the toolkit at `.toolkit` (its second checkout), not the
+    caller's own tree; the script is reached there, once, for a created AND an updated PR,
+    pinned to the commit this run pushed."""
+    run = _drift_pr_step()["run"]
+    path = ".toolkit/.github/scripts/merge_gated_pr.py"
+    assert run.count("merge_gated_pr.py") == 1 and f"python3 {path}" in run
+    assert (ROOT / path.removeprefix(".toolkit/")).is_file()
+    for want in ('--repo "$GITHUB_REPOSITORY"', '--branch "$BRANCH"', '--expect-sha "$PUSHED_SHA"',
+                 "--token DRIFT_BOT_TOKEN"):
+        assert want in run, want
+    assert 'PUSHED_SHA="$(git rev-parse HEAD)"' in run
+    assert run.index("git push --force") < run.index('PUSHED_SHA=') < run.index("merge_gated_pr.py")
+    # One call after both paths: the update path must not `exit 0` before it.
+    assert run.index("merge_gated_pr.py") > run.index("gh pr create")
+    assert "exit 0\n          else" not in run
+    toolkit_checkout = [s for s in _load("detect-upstream-changes")["jobs"]["detect"]["steps"]
+                        if (s.get("with") or {}).get("repository") == "OregonAI/corpus-toolkit"]
+    assert toolkit_checkout[0]["with"]["path"] == ".toolkit"
+
+
+def test_a_drift_pr_opened_with_the_builtin_token_is_not_waited_on():
+    """No DRIFT_BOT_TOKEN: the PR runs no CI, so there is nothing to gate on and the gate
+    would only wait out its register window. It stays open with the existing warning."""
+    run = _drift_pr_step()["run"]
+    assert 'if [ "$HAVE_BOT_TOKEN" != "true" ]; then' in run
+    before_call = run[:run.index("merge_gated_pr.py")]
+    assert before_call.count("exit 0") >= 2  # nothing-to-commit, and the built-in-token path
+    block = run[run.index('if [ "$HAVE_BOT_TOKEN" != "true" ]; then\n  echo "::warning::PR opened'):]
+    block = block[:block.index("\nfi")]
+    assert [ln.strip() for ln in block.splitlines()][-1] == "exit 0", "the exit must be its own live line"
+
+
+def test_the_drift_call_waits_for_a_lagging_head_and_names_where_the_token_may_live():
+    run = _drift_pr_step()["run"]
+    assert "--head-wait 30" in run
+    hint = run[run.index("--grant-hint"):]
+    assert "DRIFT_BOT_TOKEN" in hint and "org secret" in hint and "repo secret" in hint
 
 
 def test_the_drift_workflow_takes_a_bot_token_and_fails_when_it_cannot_open_the_pr():

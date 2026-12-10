@@ -4,6 +4,45 @@ Release notes for `corpus-toolkit`, the shared platform every OregonAI corpus pi
 
 ## Unreleased
 
+### Fixed — propagate-pin gates a private repo's bump PR over REST, and never merges an unchecked one (corpus-toolkit#245)
+
+On v1.40.0 the legs for corpus-chat, corpus-gateway and states-career-technical-education died, and on v1.40.1 those for corpus-chat and corpus-gateway died again, on `GraphQL: Resource not
+accessible by personal access token (...statusCheckRollup...)`: the step that waits for a private repo's
+own checks read them with `gh pr view --json statusCheckRollup` and `gh pr checks`, and the pin token
+cannot. The one private leg that "worked" on v1.40.1 (states-career-technical-education) was worse than a
+failure: its bump PR merged 4 seconds after it opened and 10 seconds before its first check started,
+because `gh pr merge --auto` merges at once, without requesting auto-merge, when GitHub reports the PR clean or unstable, which can be the state of a PR whose first check has not started.
+The wait-and-merge logic is now `.github/scripts/merge_gated_pr.py`: auto-merge is requested through the
+GraphQL mutation (where "clean status" is an error, not a merge), and otherwise the checks are read from
+the REST check-runs and commit-status endpoints, green must hold on two polls, and the merge is pinned
+to the head that was checked. Only the PR the run pushed is merged: its head must be the pushed commit
+(`--expect-sha`) and its base the default branch. No checks, or a red or unfinished one, still leaves the PR open. A check
+it cannot read now fails the leg and names what to grant: `Checks: Read` and `Commit statuses: Read` on
+that repo, and the repo in the token's list. REST does not remove the need for those permissions; it makes
+their absence legible. Owner action to take effect: grant them (`scripts/provision-pin-token.sh` lists them).
+
+### Fixed — the drift workflow merges its PR through the same gate and never ahead of its checks (corpus-toolkit#249)
+
+`detect-upstream-changes` ended with two `gh pr merge --auto --squash` calls, the call #245 found merging a
+pin PR 10 seconds before its first check started: gh does not request auto-merge when GitHub reports the PR
+clean or unstable, it merges. A drift PR in a repository without required checks could land with no gate
+having run (no such merge has been observed). The workflow's comment that the request "is declined and the
+PR waits" described what the CLI does not do. Both calls are replaced by one call to
+`.toolkit/.github/scripts/merge_gated_pr.py` (the script from #245, renamed from `merge_pin_pr.py`, which
+`propagate-pin` now calls under the new name; its behaviour is unchanged apart from the `expectedHeadOid` pin on its auto-merge request: `--head-wait` defaults to 0 and its messages are word for word as before), reached through the toolkit checkout
+the reusable workflow already makes, for a created and an updated `chore/drift` PR alike, pinned to the
+commit the run pushed. A drift PR with **no checks** is left open with a warning, as a pin PR is. A PR opened
+with the built-in token (no `DRIFT_BOT_TOKEN`) is left open with the existing warning and is not waited on. The script
+gained `--subject`, `--token` and `--grant-hint` (message wording only) and `--head-wait` (default 0, so the pin path
+is unchanged; the drift workflow passes 30): a force-pushed, already-open PR may show its old head for a moment, and a
+head that is not the pushed commit is re-read before the PR is called foreign. The auto-merge request now also carries
+`expectedHeadOid`, so GitHub's own merge is pinned to the checked commit for both callers. Owner action to take effect on private corpora: the token behind `DRIFT_BOT_TOKEN` (the org secret, or a repo secret of
+the same name, which a private repo on the Free plan needs) must have `Checks: Read` and `Commit statuses: Read` on that
+corpus. If it cannot read them the step stays RED and says what to grant: that is the supervisor's choice following the
+review (a missing permission is a permanent misconfiguration, not an inconclusive observation of upstream, so it is
+not the 2026-11-18 green-plus-warning case); the owner may change it to a warning. The job's own
+`permissions:` block is unchanged on purpose: adding `checks: read` would make a caller whose own permissions omit it fail to start.
+
 ## v1.40.1 — 2026-12-05
 
 ### Fixed — `record_snapshot` no longer refuses a valid `previous_content_hash` (corpus-toolkit#246)

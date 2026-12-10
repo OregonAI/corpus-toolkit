@@ -105,3 +105,16 @@ no longer the one the gate cannot see.
 What this does not settle: a corpus whose `chore/drift` PR cannot auto-merge (a private
 repo on this plan, or a red check) still starts its next run from whatever `main` last had.
 The report says so in its "Last run" section, and the PR waits.
+
+Amended 2026-12-10 UTC (corpus-toolkit#249): the workflow no longer calls `gh pr merge --auto`, which
+merges at once, without requesting auto-merge, when GitHub reports the PR clean or unstable (a state a PR is in before
+its first check starts). It calls the gated merge ADR-0014 describes (`.github/scripts/merge_gated_pr.py`): auto-merge through the
+GraphQL mutation, else the PR's own checks over REST, green on two polls, squash-merge pinned to the checked commit,
+only for the PR whose head is the commit the run pushed. A drift PR with **no checks at all is left open**
+with a warning: nothing in this ADR or ADR-0014 lets an unchecked drift PR self-merge, and the pin path leaves one
+open, so the conservative reading is used. Whether a corpus without any CI should instead land its drift state
+unchecked is an owner decision, not made here. A private repo's drift PR whose checks all pass is now merged by the step (above, "the PR waits" described the
+old behaviour). A check the script cannot read fails the step, and stays a red step: the supervisor's choice following
+the review, because a missing permission is a permanent misconfiguration and not an inconclusive observation (the
+2026-11-18 green-plus-warning rule); the owner may change it to a warning. The token behind `DRIFT_BOT_TOKEN` (org
+secret or repo secret) needs `Checks: Read` and `Commit statuses: Read` on the corpus.
