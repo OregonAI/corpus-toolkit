@@ -28,20 +28,26 @@ BRANCH = "toolkit-pin-v1.40.1"
 SHA = "a" * 40
 
 
-
-
 class FakeGh:
     """`runs` and `statuses` are lists of snapshots, one consumed per poll (the last repeats)."""
 
-    def __init__(self, runs=(), statuses=(), auto_merge_error=None, errors=None, sha=SHA):
+    def __init__(self, runs=(), statuses=(), auto_merge_error=None, errors=None, sha=SHA,
+                 base="main", closed=False, runs_total=None):
         self.runs = list(runs) or [[]]
         self.statuses = list(statuses) or [[]]
         self.auto_merge_error = auto_merge_error
         self.errors = errors or {}
         self.sha = sha
+        self.base = base
+        self.closed = closed  # the PR is closed: only a lookup that asks for state=all sees it
+        self.runs_total = runs_total
         self.auto_calls = []
         self.merged = []
+        self.deleted = []
         self.polls = 0
+
+    def pr(self, sha):
+        return {"number": 31, "node_id": "PR_node", "head": {"sha": sha}, "base": {"ref": self.base}}
 
     def _snap(self, seq):
         return seq[min(self.polls, len(seq) - 1)]
@@ -50,11 +56,16 @@ class FakeGh:
         for needle, err in self.errors.items():
             if needle in path:
                 raise err
+        if path == f"repos/{REPO}":
+            return {"default_branch": "main"}
         if "/pulls?" in path:
-            return [{"number": 31, "node_id": "PR_node", "head": {"sha": self.sha}}]
+            if self.closed and "state=open" in path:
+                return []
+            return [self.pr(self.sha)]
         if path.endswith("/check-runs?per_page=100"):
             runs = self._snap(self.runs)
-            return {"total_count": len(runs), "check_runs": runs}
+            total = len(runs) if self.runs_total is None else self.runs_total
+            return {"total_count": total, "check_runs": runs}
         if path.endswith("/status?per_page=100"):
             self.polls += 1  # statuses are read second in each poll
             sts = self._snap(self.statuses)
@@ -68,6 +79,9 @@ class FakeGh:
 
     def squash_merge(self, repo, number, sha):
         self.merged.append((repo, number, sha))
+
+    def delete_branch(self, repo, branch):
+        self.deleted.append((repo, branch))
 
 
 class Clock:
@@ -85,6 +99,7 @@ def go(gh, **kw):
     c = Clock()
     args = dict(register_wait=60, watch_timeout=300, interval=10, sleep=c.sleep, clock=c.now)
     args.update(kw)
+    args.setdefault("expect_sha", SHA)
     return mp.run(gh, REPO, BRANCH, **args)
 
 
@@ -105,6 +120,7 @@ def test_auto_merge_refused_and_checks_green_merges_the_pr_at_the_head_it_checke
     gh = FakeGh(auto_merge_error=NO_AUTO, runs=[[cr()]])
     assert go(gh) == 0
     assert gh.merged == [(REPO, 31, SHA)]
+    assert gh.deleted == [(REPO, BRANCH)]
 
 
 def test_skipped_and_neutral_checks_count_as_passing():
@@ -162,7 +178,7 @@ def test_no_checks_at_all_is_not_merged_and_is_reported(capsys):
     assert go(gh) == 0
     assert gh.merged == []
     out = capsys.readouterr().out
-    assert "no checks" in out and "merge by hand" in out
+    assert "no checks" in out and "merge by hand" in out and "#31" in out
 
 
 def test_checks_that_register_late_are_still_gated():
@@ -174,7 +190,7 @@ def test_a_head_that_moved_while_waiting_is_not_merged(capsys):
     class Moving(FakeGh):
         def get(self, path):
             if "/pulls?" in path and self.polls >= 1:
-                return [{"number": 31, "node_id": "PR_node", "head": {"sha": "b" * 40}}]
+                return [self.pr("b" * 40)]
             return super().get(path)
     gh = Moving(auto_merge_error=NO_AUTO, runs=[[cr(status="in_progress", conclusion=None)], [cr()]])
     assert go(gh) == 0
@@ -228,3 +244,105 @@ def test_a_failed_merge_call_fails_the_leg(capsys):
     gh = Boom(auto_merge_error=NO_AUTO, runs=[[cr()]])
     assert go(gh) == 1
     assert "::error::" in capsys.readouterr().out
+
+
+def test_a_failed_branch_delete_is_only_a_notice_and_the_merge_stands(capsys):
+    class NoDelete(FakeGh):
+        def delete_branch(self, repo, branch):
+            raise mp.ApiError(422, "Reference does not exist")
+    gh = NoDelete(auto_merge_error=NO_AUTO, runs=[[cr()]])
+    assert go(gh) == 0 and len(gh.merged) == 1
+    assert "not deleted" in capsys.readouterr().out
+
+
+def test_a_pending_commit_status_blocks_the_merge_even_beside_green_check_runs(capsys):
+    gh = FakeGh(auto_merge_error=NO_AUTO, runs=[[cr()]], statuses=[[{"context": "ci/x", "state": "pending"}]])
+    assert go(gh) == 0
+    assert gh.merged == [] and "did not finish" in capsys.readouterr().out
+
+
+def test_a_failing_commit_status_is_reported_red_at_once_not_as_a_timeout(capsys):
+    gh = FakeGh(auto_merge_error=NO_AUTO, runs=[[cr()]], statuses=[[{"context": "ci/x", "state": "error"}]])
+    assert go(gh) == 0
+    out = capsys.readouterr().out
+    assert gh.merged == [] and "a check failed" in out and "did not finish" not in out
+
+
+def test_more_than_a_hundred_checks_fail_the_leg_and_merge_nothing(capsys):
+    gh = FakeGh(auto_merge_error=NO_AUTO, runs=[[cr()] * 100], runs_total=101)
+    assert go(gh) == 1
+    assert gh.merged == [] and "more than 100 checks" in capsys.readouterr().out
+
+
+def test_a_closed_pr_is_not_found_so_nothing_is_merged(capsys):
+    gh = FakeGh(auto_merge_error=NO_AUTO, runs=[[cr()]], closed=True)
+    assert go(gh) == 1
+    assert gh.merged == [] and gh.auto_calls == [] and "no open PR" in capsys.readouterr().out
+
+
+def test_a_pr_closed_while_waiting_says_so_and_merges_nothing(capsys):
+    class Closing(FakeGh):
+        def get(self, path):
+            if "/pulls?" in path and self.polls >= 1:
+                return []
+            return super().get(path)
+    gh = Closing(auto_merge_error=NO_AUTO, runs=[[cr(status="in_progress", conclusion=None)], [cr()]])
+    assert go(gh) == 0 and gh.merged == []
+    out = capsys.readouterr().out
+    assert "no longer open" in out and "moved" not in out
+
+
+def test_a_pr_whose_head_is_not_the_commit_this_run_pushed_is_left_open(capsys):
+    """Someone pushed to the bump branch after the workflow did: it is not the bump."""
+    gh = FakeGh(auto_merge_error=None, runs=[[cr()]], sha="c" * 40)
+    assert go(gh, expect_sha=SHA) == 0
+    assert gh.merged == [] and gh.auto_calls == []
+    out = capsys.readouterr().out
+    assert "::warning::" in out and "left open" in out and "#31" in out
+
+
+def test_a_pr_not_based_on_the_default_branch_is_left_open(capsys):
+    gh = FakeGh(auto_merge_error=NO_AUTO, runs=[[cr()]], base="release")
+    assert go(gh) == 0
+    assert gh.merged == [] and gh.auto_calls == []
+    out = capsys.readouterr().out
+    assert "::warning::" in out and "default branch" in out and "left open" in out
+
+
+class _Proc:
+    def __init__(self, returncode=0, stdout="", stderr=""):
+        self.returncode, self.stdout, self.stderr = returncode, stdout, stderr
+
+
+def _patched_run(monkeypatch, *procs):
+    calls = []
+    queue = list(procs)
+
+    def fake_run(argv, **kw):
+        calls.append(argv)
+        return queue.pop(0)
+    monkeypatch.setattr(mp.subprocess, "run", fake_run)
+    return calls
+
+
+def test_the_real_gh_merge_call_pins_the_sha_and_squashes(monkeypatch):
+    calls = _patched_run(monkeypatch, _Proc())
+    mp.Gh().squash_merge(REPO, 31, SHA)
+    assert calls == [["gh", "api", "-X", "PUT", f"repos/{REPO}/pulls/31/merge",
+                      "-f", "merge_method=squash", "-f", f"sha={SHA}"]]
+
+
+def test_the_real_gh_deletes_the_branch_by_ref(monkeypatch):
+    calls = _patched_run(monkeypatch, _Proc())
+    mp.Gh().delete_branch(REPO, BRANCH)
+    assert calls == [["gh", "api", "-X", "DELETE", f"repos/{REPO}/git/refs/heads/{BRANCH}"]]
+
+
+def test_the_real_gh_reads_the_http_code_from_stderr(monkeypatch):
+    _patched_run(monkeypatch, _Proc(1, "", "gh: Not Found (HTTP 404)\n"), _Proc(1, "", "gh: boom"))
+    with pytest.raises(mp.ApiError) as e:
+        mp.Gh().get(f"repos/{REPO}/commits/{SHA}/check-runs")
+    assert e.value.status == 404 and "Not Found" in e.value.message
+    with pytest.raises(mp.ApiError) as e:
+        mp.Gh().get("repos/x")
+    assert e.value.status == 0

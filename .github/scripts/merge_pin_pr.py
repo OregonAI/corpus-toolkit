@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Merge a propagate-pin bump PR once its own checks have passed (ADR-0014, amended).
 
-  python3 merge_pin_pr.py --repo OregonAI/corpus-chat --branch toolkit-pin-v1.40.1
+  python3 merge_pin_pr.py --repo OregonAI/corpus-chat --branch toolkit-pin-v1.40.1 \\
+      --expect-sha <the commit this run pushed>
 
 Where a repo allows auto-merge and protects `main`, GitHub merges the PR on green and this
 script is done after one call. Where it cannot (private repos on the current plan), THIS
@@ -10,9 +11,10 @@ SCRIPT is the gate: it reads the PR's checks and squash-merges only if every one
 WHY NOT `gh pr merge --auto` AND `gh pr checks --watch`. Both go through GraphQL
 `statusCheckRollup`, which the pin token could not read in private repos (v1.40.0 and
 v1.40.1: "Resource not accessible by personal access token"), and `gh pr merge --auto`
-merges AT ONCE when GitHub reports the PR clean, which a PR is in the seconds before its
-first check registers. On v1.40.1 that merged a bump PR 4 seconds after it opened and
-10 seconds before its first check started. So: auto-merge is requested through the GraphQL
+merges AT ONCE, without requesting auto-merge, when GitHub reports the PR clean or unstable
+(gh's `isImmediatelyMergeable`; unstable includes a failing non-required check), which a PR
+can be in the seconds before its first check has started. On v1.40.1 that merged a bump PR
+4 seconds after it opened and 10 seconds before its first check started. So: auto-merge is requested through the GraphQL
 mutation directly, where "clean status" is an error and not a merge; and checks are read
 from the REST check-runs and commit-status endpoints, where a missing permission is a
 clear 403/404 on a named endpoint.
@@ -20,7 +22,9 @@ clear 403/404 on a named endpoint.
 THE RULES. A PR with no checks at all is never merged (an ungated bump is not proof of
 anything). A red or unfinished check leaves the PR open. Green must hold on two polls in a
 row, because a workflow's jobs register their checks one by one and the first job going
-green says nothing about the rest. The merge is pinned to the head commit that was checked.
+green says nothing about the rest. The merge is pinned to the head commit that was checked. Only the PR this run opened is
+merged: its head must be `--expect-sha` (the commit the workflow pushed) and its base the
+repository's default branch; anything else is left open for a human.
 A check that cannot be READ fails the leg and merges nothing.
 
 PERMISSIONS the token needs on the target repo (fine-grained PAT): Contents and Pull
@@ -107,7 +111,7 @@ def _unreadable(repo: str, endpoint: str, err: ApiError) -> str:
     )
 
 
-def run(gh, repo: str, branch: str, *, register_wait: float = 120, watch_timeout: float = 900,
+def run(gh, repo: str, branch: str, *, expect_sha: str, register_wait: float = 120, watch_timeout: float = 900,
         interval: float = 20, sleep=time.sleep, clock=time.monotonic) -> int:
     """0 = merged, auto-merge requested, or left open for a human on purpose; 1 = the leg fails."""
     owner = repo.split("/")[0]
@@ -125,6 +129,16 @@ def run(gh, repo: str, branch: str, *, register_wait: float = 120, watch_timeout
         print(f"::error::{repo}: no open PR for {branch}")
         return 1
     number, sha = pr["number"], pr["head"]["sha"]
+    try:
+        default_branch = gh.get(f"repos/{repo}")["default_branch"]
+    except ApiError as e:
+        print(f"::error::{repo}: could not read the repository's default branch: {e}")
+        return 1
+    if sha != expect_sha or pr["base"]["ref"] != default_branch:
+        print(f"::warning::{repo}: PR #{number} is not the bump this run pushed (head {sha[:9]}, "
+              f"expected {expect_sha[:9]}; base {pr['base']['ref']}, default branch {default_branch}) "
+              "— not merging; PR left open")
+        return 0
 
     try:
         gh.enable_auto_merge(pr["node_id"])
@@ -140,7 +154,10 @@ def run(gh, repo: str, branch: str, *, register_wait: float = 120, watch_timeout
         endpoint = "pulls"
         try:
             now_pr = find_pr()
-            if now_pr is None or now_pr["head"]["sha"] != sha:
+            if now_pr is None:
+                print(f"::warning::{repo}: PR #{number} is no longer open — nothing merged")
+                return 0
+            if now_pr["head"]["sha"] != sha:
                 print(f"::warning::{repo}: the PR's head moved while waiting — not merging; PR left open")
                 return 0
             endpoint = "check-runs"
@@ -168,7 +185,7 @@ def run(gh, repo: str, branch: str, *, register_wait: float = 120, watch_timeout
             break
         waited = clock() - start
         if not seen_any and waited >= register_wait:
-            print(f"::warning::{repo}: the PR has no checks, so nothing proves the bump — merge by hand")
+            print(f"::warning::{repo}: PR #{number} has no checks, so nothing proves the bump — merge by hand")
             return 0
         if seen_any and waited >= watch_timeout:
             print(f"::warning::{repo}: checks did not finish in {int(watch_timeout)}s — PR #{number} left open")
@@ -183,7 +200,7 @@ def run(gh, repo: str, branch: str, *, register_wait: float = 120, watch_timeout
     print(f"{repo}: merged #{number} (every check passed at {sha[:9]})")
     try:
         gh.delete_branch(repo, branch)
-    except (ApiError, AttributeError) as e:
+    except ApiError as e:
         print(f"::notice::{repo}: merged, but the branch {branch} was not deleted ({e})")
     return 0
 
@@ -192,11 +209,13 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--repo", required=True, help="OWNER/NAME")
     ap.add_argument("--branch", required=True)
+    ap.add_argument("--expect-sha", required=True,
+                    help="the commit this run pushed; any other PR head is left open")
     ap.add_argument("--register-wait", type=float, default=120)
     ap.add_argument("--watch-timeout", type=float, default=900)
     ap.add_argument("--interval", type=float, default=20)
     a = ap.parse_args(argv)
-    return run(Gh(), a.repo, a.branch, register_wait=a.register_wait,
+    return run(Gh(), a.repo, a.branch, expect_sha=a.expect_sha, register_wait=a.register_wait,
                watch_timeout=a.watch_timeout, interval=a.interval)
 
 

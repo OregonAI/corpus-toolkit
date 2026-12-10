@@ -108,12 +108,14 @@ the review requirement was not gating anything; the checks were. Private repos c
 carry protection on the current plan. Amended 2026-12-04: `propagate-pin` gates them
 itself, waiting for the bump PR's own checks and squash-merging only when every one passed;
 a PR with no checks, or a red or unfinished one, stays open for a human. (v1.39.0 left
-corpus-chat's green bump waiting on a human, which is what this removes.) Amended 2026-12-10
+corpus-chat's green bump waiting on a human, which is what this removes.) Amended 2026-12-10 UTC
 (corpus-toolkit#245): the gate reads checks over REST (`.github/scripts/merge_pin_pr.py`), not
 `gh pr checks`, because the pin token cannot read GraphQL `statusCheckRollup`; it needs `Checks: Read`
 and `Commit statuses: Read` on each private target, and a check it cannot read fails the leg rather than
-merging or skipping. `gh pr merge --auto` is not used: it merges at once when GitHub reports a PR clean,
-which is the state of a bump PR before its first check registers (v1.40.1 merged one that way, ungated).
+merging or skipping. `gh pr merge --auto` is not used: it merges at once, without requesting auto-merge, when GitHub reports a PR clean
+or unstable, which can be the state of a bump PR before its first check has started (v1.40.1 merged
+one that way, ungated). The script merges only the PR the run pushed (head = the pushed commit, base =
+the default branch).
 
 Before the sweep that moved the corpora to `@v1`, every corpus read as held, so the first
 release under this gate was trivially green. That is the intended opt-in shape.
