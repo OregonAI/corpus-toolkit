@@ -29,14 +29,18 @@ clean or unstable, it merges. A drift PR in a repository without required checks
 having run (no such merge has been observed). The workflow's comment that the request "is declined and the
 PR waits" described what the CLI does not do. Both calls are replaced by one call to
 `.toolkit/.github/scripts/merge_gated_pr.py` (the script from #245, renamed from `merge_pin_pr.py`, which
-`propagate-pin` now calls under the new name with unchanged behaviour), reached through the toolkit checkout
+`propagate-pin` now calls under the new name; its behaviour is unchanged apart from the `expectedHeadOid` pin on its auto-merge request: `--head-wait` defaults to 0 and its messages are word for word as before), reached through the toolkit checkout
 the reusable workflow already makes, for a created and an updated `chore/drift` PR alike, pinned to the
 commit the run pushed. A drift PR with **no checks** is left open with a warning, as a pin PR is. A PR opened
 with the built-in token (no `DRIFT_BOT_TOKEN`) is left open with the existing warning and is not waited on. The script
-gained `--subject`, `--token` and `--grant-hint` (message wording only) and `--head-wait` (default 30 s): a
-force-pushed, already-open PR may show its old head for a moment, and a head that is not the pushed commit is
-re-read before the PR is called foreign. Owner action to take effect on private corpora: `DRIFT_BOT_TOKEN` needs
-`Checks: Read` and `Commit statuses: Read` on each corpus (the step fails and says so otherwise). The job's own
+gained `--subject`, `--token` and `--grant-hint` (message wording only) and `--head-wait` (default 0, so the pin path
+is unchanged; the drift workflow passes 30): a force-pushed, already-open PR may show its old head for a moment, and a
+head that is not the pushed commit is re-read before the PR is called foreign. The auto-merge request now also carries
+`expectedHeadOid`, so GitHub's own merge is pinned to the checked commit for both callers. Owner action to take effect on private corpora: the token behind `DRIFT_BOT_TOKEN` (the org secret, or a repo secret of
+the same name, which a private repo on the Free plan needs) must have `Checks: Read` and `Commit statuses: Read` on that
+corpus. If it cannot read them the step stays RED and says what to grant: that is the supervisor's choice following the
+review (a missing permission is a permanent misconfiguration, not an inconclusive observation of upstream, so it is
+not the 2026-11-18 green-plus-warning case); the owner may change it to a warning. The job's own
 `permissions:` block is unchanged on purpose: adding `checks: read` would make a caller whose own permissions omit it fail to start.
 
 ## v1.40.1 — 2026-12-05

@@ -113,5 +113,8 @@ GraphQL mutation, else the PR's own checks over REST, green on two polls, squash
 only for the PR whose head is the commit the run pushed. A drift PR with **no checks at all is left open**
 with a warning: nothing in this ADR or ADR-0014 lets an unchecked drift PR self-merge, and the pin path leaves one
 open, so the conservative reading is used. Whether a corpus without any CI should instead land its drift state
-unchecked is an owner decision, not made here. A check the script cannot read fails the step; `DRIFT_BOT_TOKEN` needs
-`Checks: Read` and `Commit statuses: Read` on the corpus.
+unchecked is an owner decision, not made here. A private repo's drift PR whose checks all pass is now merged by the step (above, "the PR waits" described the
+old behaviour). A check the script cannot read fails the step, and stays a red step: the supervisor's choice following
+the review, because a missing permission is a permanent misconfiguration and not an inconclusive observation (the
+2026-11-18 green-plus-warning rule); the owner may change it to a warning. The token behind `DRIFT_BOT_TOKEN` (org
+secret or repo secret) needs `Checks: Read` and `Commit statuses: Read` on the corpus.

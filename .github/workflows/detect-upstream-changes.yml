@@ -203,5 +203,5 @@ jobs:
           # on DRIFT_BOT_TOKEN for this repo, and says so when it cannot read them (#249).
           python3 .toolkit/.github/scripts/merge_gated_pr.py \
             --repo "$GITHUB_REPOSITORY" --branch "$BRANCH" --expect-sha "$PUSHED_SHA" \
-            --subject "drift PR" --token DRIFT_BOT_TOKEN \
-            --grant-hint "(grant them on the org's DRIFT_BOT_TOKEN for ${GITHUB_REPOSITORY})"
+            --subject "drift PR" --token DRIFT_BOT_TOKEN --head-wait 30 \
+            --grant-hint "(on the token behind DRIFT_BOT_TOKEN for ${GITHUB_REPOSITORY}: the org secret, or a repo secret of the same name)"

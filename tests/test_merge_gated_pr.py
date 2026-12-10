@@ -72,8 +72,9 @@ class FakeGh:
             return {"state": "pending", "total_count": len(sts), "statuses": sts}
         raise AssertionError(f"unexpected GET {path}")
 
-    def enable_auto_merge(self, node_id):
+    def enable_auto_merge(self, node_id, sha):
         self.auto_calls.append(node_id)
+        self.auto_shas = getattr(self, "auto_shas", []) + [sha]
         if self.auto_merge_error:
             raise self.auto_merge_error
 
@@ -309,11 +310,23 @@ def test_a_pr_not_based_on_the_default_branch_is_left_open(capsys):
     assert "::warning::" in out and "default branch" in out and "left open" in out
 
 
+def test_auto_merge_is_requested_for_the_checked_commit_only():
+    gh = FakeGh(runs=[[cr()]])
+    assert go(gh) == 0 and gh.auto_calls == ["PR_node"] and gh.auto_shas == [SHA]
+
+
+def test_the_real_gh_auto_merge_mutation_carries_the_expected_head_oid(monkeypatch):
+    calls = _patched_run(monkeypatch, _Proc())
+    mp.Gh().enable_auto_merge("PR_node", SHA)
+    argv = calls[0]
+    assert "expectedHeadOid: $sha" in argv[argv.index("graphql") + 2] and f"sha={SHA}" in argv and "id=PR_node" in argv
+
+
 # --- The drift workflow's use of the same gate (corpus-toolkit#249) ---------------------------
 # Seam: the same `run()`, with the labels a second caller supplies, and a PR head that GitHub
 # has not yet moved to the commit this run force-pushed (an EXISTING drift PR being updated).
 
-DRIFT = dict(subject="drift PR", token="DRIFT_BOT_TOKEN", grant_hint="grant them on the org secret's token")
+DRIFT = dict(subject="drift PR", token="DRIFT_BOT_TOKEN", grant_hint="grant them on the org secret")
 
 
 def test_the_pin_wording_is_the_default(capsys):
@@ -415,3 +428,33 @@ def test_the_real_gh_reads_the_http_code_from_stderr(monkeypatch):
     with pytest.raises(mp.ApiError) as e:
         mp.Gh().get("repos/x")
     assert e.value.status == 0
+
+
+# --- Review fixes: the pin path is unchanged by default (S1) ---------------------------------
+
+def test_a_pin_style_call_leaves_a_lagging_head_open_at_once():
+    gh = LaggingGh(2, auto_merge_error=NO_AUTO, runs=[[cr()]])
+    c = Clock()
+    assert mp.run(gh, REPO, BRANCH, expect_sha=SHA, sleep=c.sleep, clock=c.now) == 0
+    assert gh.lookups == 1 and c.t == 0 and gh.merged == [] and gh.auto_calls == []
+
+
+def test_a_drift_style_call_waits_for_the_head():
+    gh = LaggingGh(2, auto_merge_error=NO_AUTO, runs=[[cr()]])
+    assert go(gh, head_wait=30, head_interval=5) == 0 and gh.merged == [("OregonAI/corpus-chat", 31, SHA)]
+
+
+def test_the_command_line_default_is_no_head_wait_and_the_flag_sets_it(monkeypatch):
+    seen = []
+    monkeypatch.setattr(mp, "run", lambda *a, **k: seen.append(k) or 0)
+    base = ["--repo", REPO, "--branch", BRANCH, "--expect-sha", SHA]
+    assert mp.main(base) == 0 and mp.main(base + ["--head-wait", "30"]) == 0
+    assert [k["head_wait"] for k in seen] == [0, 30]
+
+
+def test_the_pin_path_unreadable_message_is_word_for_word_what_it_was(capsys):
+    gh = FakeGh(auto_merge_error=NO_AUTO, errors={"/check-runs": mp.ApiError(403, "no")})
+    assert go(gh) == 1
+    assert capsys.readouterr().out.strip().endswith(
+        "Nothing was merged; grant the access (scripts/provision-pin-token.sh) and re-run this leg, "
+        "or merge the PR by hand.")

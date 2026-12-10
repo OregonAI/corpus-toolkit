@@ -179,6 +179,16 @@ def test_a_drift_pr_opened_with_the_builtin_token_is_not_waited_on():
     assert 'if [ "$HAVE_BOT_TOKEN" != "true" ]; then' in run
     before_call = run[:run.index("merge_gated_pr.py")]
     assert before_call.count("exit 0") >= 2  # nothing-to-commit, and the built-in-token path
+    block = run[run.index('if [ "$HAVE_BOT_TOKEN" != "true" ]; then\n  echo "::warning::PR opened'):]
+    block = block[:block.index("\nfi")]
+    assert [ln.strip() for ln in block.splitlines()][-1] == "exit 0", "the exit must be its own live line"
+
+
+def test_the_drift_call_waits_for_a_lagging_head_and_names_where_the_token_may_live():
+    run = _drift_pr_step()["run"]
+    assert "--head-wait 30" in run
+    hint = run[run.index("--grant-hint"):]
+    assert "DRIFT_BOT_TOKEN" in hint and "org secret" in hint and "repo secret" in hint
 
 
 def test_the_drift_workflow_takes_a_bot_token_and_fails_when_it_cannot_open_the_pr():

@@ -11,8 +11,9 @@ The wording defaults to the pin caller's; the drift caller passes `--subject "dr
 --token DRIFT_BOT_TOKEN --grant-hint "..."` so a message names what it is about.
 
 Where a repo allows auto-merge and protects `main`, GitHub merges the PR on green and this
-script is done after one call. Where it cannot (private repos on the current plan, or a PR no rule protects), THIS
-SCRIPT is the gate: it reads the PR's checks and squash-merges only if every one passed.
+script is done after one call. Where it cannot (private repos on the current plan, or a PR
+no rule protects), THIS SCRIPT is the gate: it reads the PR's checks and squash-merges only
+if every one passed.
 
 WHY NOT `gh pr merge --auto` AND `gh pr checks --watch`. Both go through GraphQL
 `statusCheckRollup`, which the pin token could not read in private repos (v1.40.0 and
@@ -20,22 +21,23 @@ v1.40.1: "Resource not accessible by personal access token"), and `gh pr merge -
 merges AT ONCE, without requesting auto-merge, when GitHub reports the PR clean or unstable
 (gh's `isImmediatelyMergeable`; unstable includes a failing non-required check), which a PR
 can be in the seconds before its first check has started. On v1.40.1 that merged a bump PR
-4 seconds after it opened and 10 seconds before its first check started. So: auto-merge is requested through the GraphQL
-mutation directly, where "clean status" is an error and not a merge; and checks are read
-from the REST check-runs and commit-status endpoints, where a missing permission is a
-clear 403/404 on a named endpoint.
+4 seconds after it opened and 10 seconds before its first check started. So: auto-merge is
+requested through the GraphQL mutation directly (for the checked commit, `expectedHeadOid`),
+where "clean status" is an error and not a merge; and checks are read from the REST
+check-runs and commit-status endpoints, where a missing permission is a clear 403/404 on a
+named endpoint.
 
 THE RULES. A PR with no checks at all is never merged (an ungated bump is not proof of
 anything). A red or unfinished check leaves the PR open. Green must hold on two polls in a
 row, because a workflow's jobs register their checks one by one and the first job going
-green says nothing about the rest. The merge is pinned to the head commit that was checked. Only the PR this run opened is
-merged: its head must be `--expect-sha` (the commit the workflow pushed) and its base the
+green says nothing about the rest. The merge is pinned to the head commit that was checked.
+Only the PR this run opened is merged: its head must be `--expect-sha` (the commit the workflow pushed) and its base the
 repository's default branch; anything else is left open for a human.
 A check that cannot be READ fails the leg and merges nothing.
 
 An UPDATED PR (the branch already had an open PR, which the force-push moved): GitHub may
 show the old head for a moment, so a head that is not `--expect-sha` is re-read for up to
-`--head-wait` seconds before the PR is called foreign. The merge stays pinned to the commit.
+`--head-wait` seconds (default 0: the pin caller does not wait; the drift caller passes 30) before the PR is called foreign. The merge stays pinned to the commit.
 
 PERMISSIONS the token needs on the target repo (fine-grained PAT): Contents and Pull
 requests read/write (already required), plus Checks: Read and Commit statuses: Read, and
@@ -54,8 +56,8 @@ PASSING = {"success", "neutral", "skipped"}
 STATUS_FAILING = {"failure", "error"}
 
 AUTO_MERGE_MUTATION = (
-    "mutation($id: ID!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, "
-    "mergeMethod: SQUASH}) { clientMutationId } }"
+    "mutation($id: ID!, $sha: GitObjectID!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, "
+    "expectedHeadOid: $sha, mergeMethod: SQUASH}) { clientMutationId } }"
 )
 
 
@@ -67,7 +69,7 @@ class ApiError(Exception):
 
 
 class Gh:
-    """The real GitHub: the `gh` CLI, authenticated by GH_TOKEN."""
+    """The real GitHub: the `gh` CLI, authenticated by GH_TOKEN or GITHUB_TOKEN."""
 
     @staticmethod
     def _call(args: list[str]) -> str:
@@ -81,8 +83,9 @@ class Gh:
     def get(self, path: str):
         return json.loads(self._call(["api", path]))
 
-    def enable_auto_merge(self, node_id: str) -> None:
-        self._call(["api", "graphql", "-f", f"query={AUTO_MERGE_MUTATION}", "-f", f"id={node_id}"])
+    def enable_auto_merge(self, node_id: str, sha: str) -> None:
+        self._call(["api", "graphql", "-f", f"query={AUTO_MERGE_MUTATION}", "-f", f"id={node_id}",
+                    "-f", f"sha={sha}"])
 
     def squash_merge(self, repo: str, number: int, sha: str) -> None:
         self._call(["api", "-X", "PUT", f"repos/{repo}/pulls/{number}/merge",
@@ -121,13 +124,13 @@ def _unreadable(repo: str, endpoint: str, err: ApiError, token: str = "pin token
         f"needs 'Checks: Read' and 'Commit statuses: Read' on {repo}, and {repo} in the token's "
         "repository list (Repository access: only select repositories). GitHub answers 404, "
         "not 403, for a private repo outside the list. Nothing was merged; grant the access "
-        f"{grant_hint} and re-run, or merge the PR by hand."
+        f"{grant_hint} and re-run this leg, or merge the PR by hand."
     )
 
 
 def run(gh, repo: str, branch: str, *, expect_sha: str, register_wait: float = 120, watch_timeout: float = 900,
         interval: float = 20, sleep=time.sleep, clock=time.monotonic, subject: str = "bump",
-        token: str = "pin token", grant_hint: str = PIN_GRANT, head_wait: float = 30,
+        token: str = "pin token", grant_hint: str = PIN_GRANT, head_wait: float = 0,
         head_interval: float = 5) -> int:
     """0 = merged, auto-merge requested, or left open for a human on purpose; 1 = the leg fails."""
     owner = repo.split("/")[0]
@@ -169,7 +172,7 @@ def run(gh, repo: str, branch: str, *, expect_sha: str, register_wait: float = 1
         return 0
 
     try:
-        gh.enable_auto_merge(pr["node_id"])
+        gh.enable_auto_merge(pr["node_id"], sha)
         print(f"{repo}: auto-merge requested for #{number}")
         return 0
     except ApiError as e:
@@ -242,7 +245,8 @@ def main(argv=None) -> int:
     ap.add_argument("--subject", default="bump", help="what the PR is, for messages (default: bump)")
     ap.add_argument("--token", default="pin token", help="name of the token, for the permission message")
     ap.add_argument("--grant-hint", default=PIN_GRANT, help="where the grant is made, for the permission message")
-    ap.add_argument("--head-wait", type=float, default=30)
+    ap.add_argument("--head-wait", type=float, default=0,
+                    help="seconds to re-read a PR head that is not --expect-sha (default 0: none)")
     ap.add_argument("--register-wait", type=float, default=120)
     ap.add_argument("--watch-timeout", type=float, default=900)
     ap.add_argument("--interval", type=float, default=20)
