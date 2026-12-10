@@ -117,7 +117,9 @@ def test_propagate_pin_runs_after_the_gate_not_on_the_tag():
 def test_propagate_pin_requests_auto_merge_and_refuses_over_a_stale_pr():
     steps = list(_steps(_load("propagate-pin")))
     runs = "\n".join(str(s.get("run", "")) for s in steps)
-    assert "gh pr merge --auto" in runs
+    assert "merge_pin_pr.py" in runs
+    assert "gh pr merge" not in runs and "gh pr checks" not in runs, \
+        "gh pr merge --auto merges an un-checked clean PR at once; gh pr checks needs statusCheckRollup (#245)"
     assert "toolkit-pin-" in runs and "still has a bump PR open from an earlier release" in runs
 
 

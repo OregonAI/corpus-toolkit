@@ -4,6 +4,22 @@ Release notes for `corpus-toolkit`, the shared platform every OregonAI corpus pi
 
 ## Unreleased
 
+### Fixed — propagate-pin gates a private repo's bump PR over REST, and never merges an unchecked one (corpus-toolkit#245)
+
+On v1.40.0 and again on v1.40.1 the legs for corpus-chat and corpus-gateway died on `GraphQL: Resource not
+accessible by personal access token (...statusCheckRollup...)`: the step that waits for a private repo's
+own checks read them with `gh pr view --json statusCheckRollup` and `gh pr checks`, and the pin token
+cannot. The one private leg that "worked" on v1.40.1 (states-career-technical-education) was worse than a
+failure: its bump PR merged 4 seconds after it opened and 10 seconds before its first check started,
+because `gh pr merge --auto` merges at once when GitHub reports the PR clean, which an un-checked PR is.
+The wait-and-merge logic is now `.github/scripts/merge_pin_pr.py`: auto-merge is requested through the
+GraphQL mutation (where "clean status" is an error, not a merge), and otherwise the checks are read from
+the REST check-runs and commit-status endpoints, green must hold on two polls, and the merge is pinned
+to the head that was checked. No checks, or a red or unfinished one, still leaves the PR open. A check
+it cannot read now fails the leg and names what to grant: `Checks: Read` and `Commit statuses: Read` on
+that repo, and the repo in the token's list. REST does not remove the need for those permissions; it makes
+their absence legible. Owner action to take effect: grant them (`scripts/provision-pin-token.sh` lists them).
+
 ## v1.40.1 — 2026-12-05
 
 ### Fixed — `record_snapshot` no longer refuses a valid `previous_content_hash` (corpus-toolkit#246)

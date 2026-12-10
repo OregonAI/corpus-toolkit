@@ -31,7 +31,8 @@
 #
 # SETUP REQUIRED, and it will do nothing without it. `secrets.GITHUB_TOKEN` cannot write to
 # another repository, so this needs a PAT (or GitHub App token) stored as CORPUS_PIN_TOKEN,
-# with `contents: write` and `pull_requests: write` on the target repos. Run
+# with `contents: write` and `pull_requests: write` on the target repos, plus `checks: read`
+# and `statuses: read` for the private ones it gates itself. Run
 # `scripts/provision-pin-token.sh`, which walks the whole thing.
 #
 # A MISSING TOKEN IS A FAILURE, not a warning. It used to "report what it would have done
@@ -251,26 +252,11 @@ jobs:
           gh pr create --title "chore: move the corpus-toolkit serving pin to ${TAG}" \
             --body "$(printf 'Automated by corpus-toolkit propagate-pin, after the release gate and its canary passed for %s (ADR-0014).\n\n%s\n\nThis moves only what the served image installs. CI already runs the toolkit at the floating `@v1`, which this release advanced. If this PR is red, the corpus'"'"'s own `--check` gates disagree with the new toolkit — see corpus-toolkit CHANGELOG.md and MIGRATION.md for what changed.\n' "$TAG" "$(cat /tmp/bump.txt)")" \
             || echo "PR already exists for $BRANCH"
-          if gh pr merge --auto --squash "$BRANCH"; then
-            exit 0
-          fi
-          # No auto-merge here (a private repo on this plan: no protection, no auto-merge).
-          # Be the gate ourselves: wait for the PR's own checks, merge only if all passed.
-          # Checks take a few seconds to register after the push; none at all after two
-          # minutes means the repo has no CI, and an ungated bump is not merged.
-          echo "::notice::${{ matrix.repo }}: auto-merge unavailable; waiting for the PR's checks"
-          n=0
-          for _ in $(seq 24); do
-            n=$(gh pr view "$BRANCH" --json statusCheckRollup --jq '.statusCheckRollup | length')
-            [ "$n" -gt 0 ] && break
-            sleep 5
-          done
-          if [ "$n" -eq 0 ]; then
-            echo "::warning::${{ matrix.repo }}: the PR has no checks, so nothing proves the bump — merge by hand"
-            exit 0
-          fi
-          if ! timeout 900 gh pr checks "$BRANCH" --watch --interval 20; then
-            echo "::warning::${{ matrix.repo }}: a check failed or did not finish in 15 minutes — PR left open"
-            exit 0
-          fi
-          gh pr merge --squash --delete-branch "$BRANCH"
+          # Auto-merge where the repo allows it; where it does not (a private repo on this
+          # plan), the script is the gate: it reads the PR's own checks over REST and merges
+          # only if every one passed. No checks at all, or a red or unfinished one, leaves the
+          # PR open; a check it cannot READ fails this leg and names the permission (#245).
+          # The gh CLI's own merge and check-watch commands are not used (see the script's
+          # docstring): one merges an un-checked PR at once, the other needs GraphQL.
+          python3 ../toolkit/.github/scripts/merge_pin_pr.py \
+            --repo "OregonAI/${{ matrix.repo }}" --branch "$BRANCH"
