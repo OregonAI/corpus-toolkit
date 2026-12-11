@@ -4,6 +4,12 @@ Release notes for `corpus-toolkit`, the shared platform every OregonAI corpus pi
 
 ## Unreleased
 
+### Changed — the corpora manifest lists `states-career-technical-education` as public and on the CI track
+
+The owner made the repo public on 2026-12-11. Its manifest entry is now `visibility: public`, `ci_track: true`, so
+the release gate's canary clones and validates it like every other live corpus (ten canary legs, was nine).
+Nothing else changes: it was already a propagate-pin target.
+
 ### Fixed — the Word and Excel readers no longer write a space before the pipe of a row whose first cell is empty (corpus-toolkit#251)
 
 `docx_to_text` and `xlsx_to_text` joined a table row's cells with `" | "`, so a row whose first cell was

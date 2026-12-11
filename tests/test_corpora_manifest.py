@@ -35,9 +35,9 @@ def test_canary_targets_are_live_public_corpora_on_the_ci_track():
     public_live = {r["name"] for r in repos
                    if r["name"] in corpora.live_corpora(repos) and r["visibility"] == "public"}
     assert set(targets) == public_live, \
-        "every live PUBLIC corpus is on the CI track today, so the canary covers all nine of them"
-    assert "states-career-technical-education" not in targets, \
-        "private during its pilot: the public release gate cannot clone it"
+        "every live PUBLIC corpus is on the CI track today, so the canary covers all ten of them"
+    assert "states-career-technical-education" in targets, \
+        "public since 2026-12-11: the release gate clones it like every other corpus"
     for name in targets:
         r = by[name]
         assert r["visibility"] == "public" and r["status"] == "live" and r["ci_track"]
@@ -49,7 +49,7 @@ def test_pin_targets_include_the_consumer_tier_and_the_template():
     targets = set(corpora.pin_targets(corpora.load_manifest()))
     assert {"corpus-gateway", "corpus-chat", "oregon-stories", "corpus-template"} <= targets
     assert "states-career-technical-education" in targets, \
-        "a private live corpus still pins the toolkit, so propagate-pin must reach it"
+        "a live corpus pins the toolkit, so propagate-pin must reach it"
     assert "corpus-toolkit" not in targets and "oregon-records-retention" not in targets
 
 
