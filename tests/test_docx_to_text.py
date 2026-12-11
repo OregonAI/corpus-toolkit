@@ -13,6 +13,7 @@ its text for every file the four defects in #219 do not touch.
 Skipped without pandoc on a developer machine only: in CI (CI=true) a missing pandoc fails these
 tests, so the gate cannot pass unread."""
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -39,7 +40,9 @@ UNTOUCHED = ["wa-ea-185-10.docx", "wv-csr-163-2.docx", "me-cmr-29-250-ch950.docx
 @needs_pandoc
 @pytest.mark.parametrize("name", UNTOUCHED)
 def test_default_text_is_the_sibling_readers_text_for_untouched_files(name):
-    assert dt.docx_to_text(raw(name)) == sibling.docx_to_text(raw(name))
+    # The sibling copy still writes a leading space before the pipe of a row whose first cell is empty
+    # (corpus-toolkit#251); this reader no longer does, and that is the one allowed difference.
+    assert dt.docx_to_text(raw(name)) == re.sub(r"(?m)^ \|", "|", sibling.docx_to_text(raw(name)))
 
 
 # ---- the pandoc requirement ----------------------------------------------------------------
@@ -309,3 +312,57 @@ def test_docx_to_text_refuses_a_damaged_zip_directory_with_docx_reader_error():
     b[b.rindex(b"PK\x01\x02") + 6] = 97
     with pytest.raises(dt.DocxReaderError):
         dt.docx_to_text(bytes(b))
+
+
+# ---- a table row whose first cell is empty starts at its pipe (corpus-toolkit#251) ---------------
+
+def _tbl(*rows: list[str]) -> str:
+    def cell(t: str) -> str:
+        return f"<w:tc><w:p><w:r><w:t>{t}</w:t></w:r></w:p></w:tc>" if t else "<w:tc><w:p/></w:tc>"
+    return "<w:tbl>" + "".join("<w:tr>" + "".join(cell(t) for t in r) + "</w:tr>" for r in rows) + "</w:tbl>"
+
+
+def _table_lines(*rows: list[str]) -> list[str]:
+    return dt.docx_to_text(_docx(_tbl(*rows)), min_words=0).splitlines()
+
+
+@needs_pandoc
+def test_a_row_with_an_empty_first_cell_starts_at_its_pipe_not_after_a_space():
+    assert _table_lines(["", "b"]) == ["| b"]
+
+
+@needs_pandoc
+def test_empty_middle_cells_keep_their_columns_and_an_empty_last_cell_leaves_no_trailing_space():
+    assert _table_lines(["a", "", "c"], ["", "", "c"], ["a", "b", ""]) == ["a |  | c", "|  | c", "a | b |"]
+
+
+@needs_pandoc
+def test_the_block_of_a_row_with_an_empty_first_cell_starts_at_its_pipe_too():
+    rows = [b for b in dt.docx_blocks(_docx(_tbl(["", "b"], ["a", "b"]))) if b.kind == "table_row"]
+    assert [b.text for b in rows] == ["| b", "a | b"]
+
+
+# SHA-256 of each repo fixture's text as v1.40.1 wrote it, with the leading space before a pipe removed
+# (measured on the unfixed reader, not derived from this one). Equal digests prove the fix changed
+# nothing but that space: or-perkins-plan-app-h.docx has one such row, the others none.
+_DIGESTS_V1_40_1_LEADING_SPACE_REMOVED = {
+    "ca-simm-18b.docx": "db3bf93ebb83143333c017ddef40215a237fbb830f0cb34aa852d4884115ca59",
+    "me-cmr-29-250-ch950.docx": "cf223a2226145d7e1e15e4430e38395e2ab7221b29563fffedc8fec8bd04cafd",
+    "or-eis-ai-attachment-a.docx": "25ca43a305b2bee070ced2dd496b42e4ccb9a33918163df904fbbdd449ecb3c2",
+    "or-perkins-plan-app-c.docx": "62a7a6225bb9632a87d2a8e1f9d0320c87d9d35ecc3d874dd0fce3c02ebe2854",
+    "or-perkins-plan-app-h.docx": "859be536a9e40fec26245cce7a35d044238ada92edaa4b89db658d7ef6030e29",
+    "or-perkins-plan-cover-and-text-boxes.docx": "4d1fcc152670a97d4821c451b6c477cb7afa895aced6c9bde425dad9a092f1cd",
+    "ut-dts-4000-0008.docx": "88d3228e719a7d534c20dc82c06473e1f80952205db8159538c9fab67a56ef8a",
+    "wa-data-01-04-g.docx": "c15d4dfd2330b5d9e56540b58dd266cf03c5916b726c9e532842e5596bd2e50a",
+    "wa-ea-185-10.docx": "8f4abaee21385f26daee3a8750e1e9321fb163a37913b7f78cf1961de154181d",
+    "wv-csr-163-2.docx": "7458c916765d6cc989006fe8ffb7976c7381f753b2342af4c4c010dae6d85e27",
+}
+
+
+@needs_pandoc
+@pytest.mark.parametrize("name", sorted(_DIGESTS_V1_40_1_LEADING_SPACE_REMOVED))
+def test_the_row_start_fix_changes_nothing_else_in_any_fixtures_text(name):
+    import hashlib
+    text = dt.docx_to_text(raw(name), min_words=0)
+    assert not any(l.startswith(" |") for l in text.splitlines())
+    assert hashlib.sha256(text.encode()).hexdigest() == _DIGESTS_V1_40_1_LEADING_SPACE_REMOVED[name]

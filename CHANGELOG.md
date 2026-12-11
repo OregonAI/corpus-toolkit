@@ -4,6 +4,21 @@ Release notes for `corpus-toolkit`, the shared platform every OregonAI corpus pi
 
 ## Unreleased
 
+### Fixed — the Word and Excel readers no longer write a space before the pipe of a row whose first cell is empty (corpus-toolkit#251)
+
+`docx_to_text` and `xlsx_to_text` joined a table row's cells with `" | "`, so a row whose first cell was
+empty came out as ` | b`, with a leading space; the HTML readers in the corpora write `| b`. Both readers now
+write `| b`. Measured on v1.40.1 and unchanged: an empty last cell leaves no stray space (the Excel reader drops
+trailing empty cells, and the Word reader strips each line's end, so `a | b |` ends at its pipe), and an empty
+middle cell keeps its place (`a |  | c` stays distinguishable from `a | c`; `|  | c` for an empty first and middle
+cell). `docx_blocks` returns the same `table_row` text as `docx_to_text`, so its blocks change the same way.
+No other reader in the toolkit writes table rows from a document (`status.py` and `sources/drift_report.py`
+write toolkit's own report tables, which have no empty first cell by construction); `corpus_toolkit/_table_row.py`
+holds the one join both readers use. Across the repo's fixtures, the text of the ten Word files and three
+workbooks is byte-identical except for those rows (one in `or-perkins-plan-app-h.docx`, two in the Iowa and
+three in the Kentucky workbook), proved by digests measured on v1.40.1. **A corpus that takes this release
+must regenerate** the documents it mirrored from Word and Excel files: see `MIGRATION.md`.
+
 ### Fixed — propagate-pin gates a private repo's bump PR over REST, and never merges an unchecked one (corpus-toolkit#245)
 
 On v1.40.0 the legs for corpus-chat, corpus-gateway and states-career-technical-education died, and on v1.40.1 those for corpus-chat and corpus-gateway died again, on `GraphQL: Resource not

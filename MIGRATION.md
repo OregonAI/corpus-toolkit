@@ -1612,3 +1612,27 @@ files to re-derive from and must re-fetch to measure.
 
 **Also not changed here**: after such a re-fetch `record_snapshot(...).fresh` is False. That, and the
 two uncovered shapes, are addressed by the next entry (#241).
+
+### Unreleased — Word and Excel table rows with an empty first cell lose their leading space (corpus-toolkit#251)
+
+`docx_to_text`, `docx_blocks` and `xlsx_to_text` now write a row whose first cell is empty as `| b`, where
+v1.40.1 and earlier wrote ` | b`. This changes the text of documents already mirrored from Word and Excel
+files, and nothing in the corpus will notice by itself: the stored `.txt` stays as it was until it is
+regenerated, and a re-fetch of unchanged source bytes does not rewrite it.
+
+**Find the affected documents.** In a corpus on an earlier toolkit, any line that starts with a space and a pipe
+came from this defect (an HTML table row never starts with a space):
+
+```bash
+grep -rlE '^ \|' path/to/extracted-text-or-documents     # files with at least one such line
+```
+
+**What to do.** After pinning the release that carries this change, re-derive the text of each listed document
+with the corpus's own ingester (delete its stale `.txt`, run the ingester) and commit the result, with the
+`source_sha256` the ingester records. Word and Excel documents with no such line are byte-identical under the
+new reader and need nothing. A verbatim document whose body was regenerated must still pass
+`corpus-verify-provenance` against its new snapshot text. A corpus that stores the text in a
+document body must regenerate that body too, since only the leading space differs. Re-run the grep: it must find nothing.
+
+No signature, import path or other output changes. A corpus that copied a reader instead of importing it (the
+sibling reader in `tests/docx_sibling_reference.py` is such a copy) keeps the old form until it takes the new one.
