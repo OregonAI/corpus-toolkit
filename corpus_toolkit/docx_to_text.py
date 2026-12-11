@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from xml.dom import minidom
 from xml.parsers.expat import ExpatError
 
+from corpus_toolkit._table_row import join_row
+
 MIN_WORDS = 30   # default for `docx_to_text`: a file with fewer words is refused as having no text
 
 _BULLET = "\u2022 "
@@ -154,7 +156,7 @@ class _Pandoc:
         for row in rows:
             cells = [self.cell_text(cell) for cell in row[1]]
             if any(cells):
-                lines.append(" | ".join(cells))
+                lines.append(join_row(cells))
                 self.emit("table_row", lines[-1:])
         return lines
 

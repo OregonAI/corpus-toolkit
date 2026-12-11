@@ -4,6 +4,7 @@ Workbooks are built with openpyxl in the tests; the real-bytes tests read tests/
 README). Needs the `xlsx` extra: skipped without openpyxl on a developer machine only, and in CI (CI=true)
 a missing openpyxl FAILS the module, so it cannot pass unread."""
 import datetime
+import hashlib
 import io
 import os
 import re
@@ -49,7 +50,7 @@ def test_empty_rows_and_trailing_empty_cells_are_dropped_but_inner_gaps_keep_the
         ws.append(["a", None, "c", None, None])
         ws.append([None, None])
         ws.append([None, "b"])
-    assert xlsx_to_text(book(build)) == "S\na |  | c\n | b\n"
+    assert xlsx_to_text(book(build)) == "S\na |  | c\n| b\n"
 
 
 def test_whitespace_inside_a_cell_is_one_space_so_a_row_stays_one_line():
@@ -432,3 +433,36 @@ def test_real_iowa_list_writes_its_m_yyyy_dates_as_the_cell_shows_them():
     assert text.splitlines()[0]
     assert any(re.search(r"\| \d{1,2}-20\d\d( \||$)", l) for l in text.splitlines())
     assert "00:00:00" not in text
+
+
+# ---- a row whose first cell is empty starts at its pipe (corpus-toolkit#251) ---------------------
+
+def test_a_row_with_an_empty_first_cell_starts_at_its_pipe_not_after_a_space():
+    def build(wb):
+        ws = wb.active
+        ws.title = "S"
+        ws.append([None, "b"])
+        ws.append([None, None, "c"])
+        ws.append(["a", None, "c"])
+        ws.append(["a", "b"])
+    assert xlsx_to_text(book(build)) == "S\n| b\n|  | c\na |  | c\na | b\n"
+
+
+# SHA-256 of each fixture's text as v1.40.1 wrote it, with the leading space before a pipe removed
+# (measured on the unfixed reader, not derived from this one). Equal digests prove the fix changed
+# nothing but that space; the Iowa, Kentucky and New Jersey files have 2, 3 and 0 such rows.
+# To regenerate after an intentional reader change: unpack the previous release (`git archive v1.40.1 corpus_toolkit`
+# into a scratch dir), read each fixture with that copy's reader (xlsx_to_text(raw)),
+# and print `hashlib.sha256(re.sub(r'(?m)^ \|', '|', text).encode()).hexdigest()`.
+_DIGESTS_V1_40_1_LEADING_SPACE_REMOVED = {
+    "ia-irc-list-by-tier.xlsx": "97ab1bf07324daa602cc285e7e413cf95088f42ab2356e8438f46b074fcac131",
+    "ky-valid-industry-certifications-2026-27.xlsx": "b13f684487c9424f5d0cd1062ee18bd10d555e53a73172f8e6d83fd5fd371e64",
+    "nj-ivc-list.xlsx": "3a6ce759dd965aa5529cbd3eee9179b5d008245d381add520473ce2d85496d24",
+}
+
+
+@pytest.mark.parametrize("name", sorted(_DIGESTS_V1_40_1_LEADING_SPACE_REMOVED))
+def test_the_row_start_fix_changes_nothing_else_in_any_fixtures_text(name):
+    text = xlsx_to_text((FIX / name).read_bytes())
+    assert not any(l.startswith(" |") for l in text.splitlines())
+    assert hashlib.sha256(text.encode()).hexdigest() == _DIGESTS_V1_40_1_LEADING_SPACE_REMOVED[name]

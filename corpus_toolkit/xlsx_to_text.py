@@ -14,6 +14,8 @@ import re
 import zipfile
 from decimal import ROUND_HALF_UP, Decimal
 
+from corpus_toolkit._table_row import join_row
+
 try:
     import openpyxl
 except ImportError as exc:      # the extra is optional: say which one to install
@@ -152,7 +154,7 @@ def _rows(ws) -> tuple[list[str], int, int]:
         while cells and not cells[-1]:
             cells.pop()
         if cells:
-            lines.append(" | ".join(cells))
+            lines.append(join_row(cells))
     return lines, hidden_rows, len(hidden_cols)
 
 

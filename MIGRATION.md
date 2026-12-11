@@ -1612,3 +1612,38 @@ files to re-derive from and must re-fetch to measure.
 
 **Also not changed here**: after such a re-fetch `record_snapshot(...).fresh` is False. That, and the
 two uncovered shapes, are addressed by the next entry (#241).
+
+### Unreleased — Word and Excel table rows with an empty first cell lose their leading space (corpus-toolkit#251)
+
+`docx_to_text`, `docx_blocks` and `xlsx_to_text` now write a row whose first cell is empty as `| b`, where
+v1.40.1 and earlier wrote ` | b`. This changes the text of documents already mirrored from Word and Excel
+files. The stored `.txt` stays as it was until it is regenerated, and whether anything in the corpus
+notices depends on how it compares text. A gate that re-derives the text from the held source file and
+compares it exactly (`==`) fails on every affected document as soon as the pin moves, until the documents
+are re-derived. A gate that compares with the toolkit's `same_words` (`a.split() == b.split()`) stays green,
+because a leading space is not a difference to it, so the stale text survives until someone regenerates it:
+for such a corpus the check below is the only signal.
+
+**Find the affected documents.** A document is affected when its text, written by an earlier toolkit, has a
+line that starts with a space and a pipe, and its source is a Word or Excel file. A bare grep
+for such lines over all the text also lists HTML-derived documents, which this change does not touch.
+`record_snapshot` keeps the raw file as `<snapshot_dir>/<id>.<fmt>`, with `fmt` the raw file's extension,
+and the text beside it as `<snapshot_dir>/<id>.txt`. So an affected id is one whose `.docx` or `.xlsx` sits
+next to a `.txt` with such a line (a corpus that keeps no raw files cannot use this and must go by the
+ids it knows were read from Word or Excel files):
+
+```bash
+for f in path/to/snapshot_dir/*.docx path/to/snapshot_dir/*.xlsx; do
+  grep -qE '^ \|' "${f%.*}.txt" && echo "${f%.*}"     # one id per affected document
+done
+```
+
+**What to do.** After pinning the release that carries this change, re-derive the text of each listed document
+with the corpus's own ingester (delete its stale `.txt`, run the ingester) and commit the result, with the
+`source_sha256` the ingester records. Word and Excel documents with no such line are byte-identical under the
+new reader and need nothing. A verbatim document whose body was regenerated must still pass
+`corpus-verify-provenance` against its new snapshot text. A corpus that stores the text in a
+document body must regenerate that body too, since only the leading space differs. Re-run the check: it must list nothing.
+
+No signature, import path or other output changes. A corpus that copied a reader instead of importing it (the
+sibling reader in `tests/docx_sibling_reference.py` is such a copy) keeps the old form until it takes the new one.
