@@ -12,6 +12,7 @@ its text for every file the four defects in #219 do not touch.
 
 Skipped without pandoc on a developer machine only: in CI (CI=true) a missing pandoc fails these
 tests, so the gate cannot pass unread."""
+import hashlib
 import os
 import re
 import shutil
@@ -345,6 +346,9 @@ def test_the_block_of_a_row_with_an_empty_first_cell_starts_at_its_pipe_too():
 # SHA-256 of each repo fixture's text as v1.40.1 wrote it, with the leading space before a pipe removed
 # (measured on the unfixed reader, not derived from this one). Equal digests prove the fix changed
 # nothing but that space: or-perkins-plan-app-h.docx has one such row, the others none.
+# To regenerate after an intentional reader change: unpack the previous release (`git archive v1.40.1 corpus_toolkit`
+# into a scratch dir), read each fixture with that copy's reader (docx_to_text(raw, min_words=0)),
+# and print `hashlib.sha256(re.sub(r'(?m)^ \|', '|', text).encode()).hexdigest()`.
 _DIGESTS_V1_40_1_LEADING_SPACE_REMOVED = {
     "ca-simm-18b.docx": "db3bf93ebb83143333c017ddef40215a237fbb830f0cb34aa852d4884115ca59",
     "me-cmr-29-250-ch950.docx": "cf223a2226145d7e1e15e4430e38395e2ab7221b29563fffedc8fec8bd04cafd",
@@ -362,7 +366,6 @@ _DIGESTS_V1_40_1_LEADING_SPACE_REMOVED = {
 @needs_pandoc
 @pytest.mark.parametrize("name", sorted(_DIGESTS_V1_40_1_LEADING_SPACE_REMOVED))
 def test_the_row_start_fix_changes_nothing_else_in_any_fixtures_text(name):
-    import hashlib
     text = dt.docx_to_text(raw(name), min_words=0)
     assert not any(l.startswith(" |") for l in text.splitlines())
     assert hashlib.sha256(text.encode()).hexdigest() == _DIGESTS_V1_40_1_LEADING_SPACE_REMOVED[name]

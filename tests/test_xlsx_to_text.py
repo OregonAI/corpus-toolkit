@@ -4,6 +4,7 @@ Workbooks are built with openpyxl in the tests; the real-bytes tests read tests/
 README). Needs the `xlsx` extra: skipped without openpyxl on a developer machine only, and in CI (CI=true)
 a missing openpyxl FAILS the module, so it cannot pass unread."""
 import datetime
+import hashlib
 import io
 import os
 import re
@@ -450,6 +451,9 @@ def test_a_row_with_an_empty_first_cell_starts_at_its_pipe_not_after_a_space():
 # SHA-256 of each fixture's text as v1.40.1 wrote it, with the leading space before a pipe removed
 # (measured on the unfixed reader, not derived from this one). Equal digests prove the fix changed
 # nothing but that space; the Iowa, Kentucky and New Jersey files have 2, 3 and 0 such rows.
+# To regenerate after an intentional reader change: unpack the previous release (`git archive v1.40.1 corpus_toolkit`
+# into a scratch dir), read each fixture with that copy's reader (xlsx_to_text(raw)),
+# and print `hashlib.sha256(re.sub(r'(?m)^ \|', '|', text).encode()).hexdigest()`.
 _DIGESTS_V1_40_1_LEADING_SPACE_REMOVED = {
     "ia-irc-list-by-tier.xlsx": "97ab1bf07324daa602cc285e7e413cf95088f42ab2356e8438f46b074fcac131",
     "ky-valid-industry-certifications-2026-27.xlsx": "b13f684487c9424f5d0cd1062ee18bd10d555e53a73172f8e6d83fd5fd371e64",
@@ -459,7 +463,6 @@ _DIGESTS_V1_40_1_LEADING_SPACE_REMOVED = {
 
 @pytest.mark.parametrize("name", sorted(_DIGESTS_V1_40_1_LEADING_SPACE_REMOVED))
 def test_the_row_start_fix_changes_nothing_else_in_any_fixtures_text(name):
-    import hashlib
     text = xlsx_to_text((FIX / name).read_bytes())
     assert not any(l.startswith(" |") for l in text.splitlines())
     assert hashlib.sha256(text.encode()).hexdigest() == _DIGESTS_V1_40_1_LEADING_SPACE_REMOVED[name]
