@@ -4,6 +4,8 @@ Release notes for `corpus-toolkit`, the shared platform every OregonAI corpus pi
 
 ## Unreleased
 
+## v1.40.2 — 2026-12-11
+
 ### Changed — the corpora manifest lists `states-career-technical-education` as public and on the CI track
 
 The owner made the repo public on 2026-12-11. Its manifest entry is now `visibility: public`, `ci_track: true`, so
