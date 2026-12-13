@@ -30,14 +30,14 @@ request or startup waits for it. `GET <path>/healthz` reports the same under `se
 ### Added — everything a corpus image build needs to build and trust its own embeddings index (corpus-toolkit#256, second piece after #257)
 
 **A server that can prove its index is current no longer hashes the content at start.** `corpus_fingerprint` over the largest
-corpus (83,975 documents) takes about 88 s of one thread after every start (measured again: FRESH_BEFORE s). The build now
+corpus (83,975 documents) takes about 88 s of one thread after every start (measured again: 89.7 s and 91.4 s). The build now
 records, beside the unchanged `fingerprint`, `content_state` (`repo_state`: git HEAD plus a digest of `git status`, the key the full-text
 cache `ensure_index` already uses) and `content_listing` (a digest of every content file's path and size) in `meta.json`. The start-up check trusts the
 recorded fingerprint only when both equal what the server sees now; otherwise it hashes exactly as before. The record is written only from a **clean** git
 checkout, a whole-corpus (not `--limit`) build, and content that did not move during the build, because `git status` names a modified path, not its bytes.
 So an image (the checkout it was built from) is judged from the record and a dev checkout whose files changed recomputes. `corpus_overview().semantic.index`
 gains `determined`: `recorded` or `computed` on `current` and `stale` (the `index` block is itself unreleased since #257, so no released shape changes).
-Measured on that corpus with an index built to a scratch `--out` (hashing backend), start to `current`: FRESH_BEFORE s before, FRESH_AFTER s after.
+Measured on that corpus with an index built to a scratch `--out` (hashing backend), start to `current`: 89.7 s and 91.4 s before (two runs), 2.3 s and 2.5 s after (two runs).
 An index without the two fields loads and is judged as before; `--check` still always hashes.
 
 **`plugins.semantic_model_revision`** in `_meta/corpus.yml`: the commit (40 lowercase hex characters; a branch or tag is refused at load; needs `semantic_model`)

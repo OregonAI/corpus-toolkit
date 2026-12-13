@@ -112,7 +112,7 @@ and not its bytes: a file edited again would look the same), from a whole-corpus
 else (no git, a dirty tree, an index from before this field, a changed commit, a content file added that git ignores) gives `determined: "computed"` and the
 hash, so a dev checkout whose files changed recomputes and an image, whose served tree is the checkout it was built from, never does. The record never
 changes `fingerprint` and `--check` does not use it: it always hashes.
-MEASURED_PLACEHOLDER
+Measured on that corpus (index built to a scratch `--out` with the hashing backend, one thread, start to `current`): 89.7 s and 91.4 s without the record, 2.3 s and 2.5 s with it (what remains is `git status` over 84k files, the file listing and loading the config).
 
 ## Building the index in the image build (corpus-toolkit#256)
 
