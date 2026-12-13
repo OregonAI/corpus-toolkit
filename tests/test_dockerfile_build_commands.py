@@ -395,7 +395,10 @@ def test_no_extra_named_checks_nothing_and_says_so(tmp_path):
 def test_the_extras_check_works_on_a_python_without_tomllib(tmp_path, monkeypatch):
     """3.10 is in the test matrix and has no `tomllib`; the gate carries `tomli` for it. The
     first version of this check imported `tomllib` directly and failed every 3.10 leg."""
-    import tomllib as real
+    try:
+        import tomllib as real          # 3.11+: borrow the parser, then hide the module
+    except ModuleNotFoundError:         # 3.10: the situation itself; tomli is in the test extra
+        import tomli as real
     fake = type(sys)("tomli")
     fake.loads = real.loads
     monkeypatch.setitem(sys.modules, "tomllib", None)      # `import tomllib` now raises ImportError
