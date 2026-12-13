@@ -52,6 +52,7 @@ import subprocess
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
+from .seedlist import SeedStubs, share as _share
 from ..repo import content_files, extract_fulltext, parse_frontmatter, repo_state
 
 # THE one definition. `framework` re-exports it by importing this name; nothing else may
@@ -445,6 +446,7 @@ class FileBackend:
     def __init__(self, config, semantic=None):
         self.config = config
         self._semantic = semantic
+        self._seed = SeedStubs(config)
 
     # ---------- FTS index ----------
 
@@ -897,7 +899,13 @@ class FileBackend:
         content_mode: stub. A document with no jurisdiction anywhere is reported under
         `unspecified` rather than filed under "" or an invented name, as `overview` does.
         With `jurisdiction`, only that one is reported, and one the corpus does not carry
-        is a zero entry with `in_corpus: false` -- the answer coverage exists to give."""
+        is a zero entry with `in_corpus: false` -- the answer coverage exists to give.
+
+        When the corpus declares a seed manifest, each jurisdiction also carries `seed`:
+        `entries` (seed entries that are not watch-only), `stubs` (those marked `stub: true`)
+        and `stub_share`, a separate measure from `documents`/`stubs`, never added to them
+        (corpus-toolkit#252). `seed_list` says whether the seed list could be measured, and why
+        not if it could not."""
         con = self.ensure_index()
 
         def tally(where: str, args: tuple) -> dict:
@@ -917,17 +925,47 @@ class FileBackend:
             return {"documents": n_doc, "stubs": n_stub, "total": total,
                     "stub_share": (n_stub / total) if total else None, "tags": tags}
 
+        seed = self._seed.read()
+        by_seed = seed.get("by_jurisdiction") or {}
+
+        def seed_block(j: str) -> dict:
+            row = by_seed.get(j) or {"entries": 0, "stubs": 0}
+            return {**row, "stub_share": _share(row["entries"], row["stubs"])}
+
+        def add_seed(entry: dict, j: str) -> dict:
+            if seed["measured"]:
+                entry["seed"] = seed_block(j)
+            return entry
+
         if jurisdiction:
-            entry = tally("jurisdiction = ?", (jurisdiction,))
+            entry = add_seed(tally("jurisdiction = ?", (jurisdiction,)), jurisdiction)
             entry["in_corpus"] = entry["total"] > 0
-            return {"jurisdictions": {jurisdiction: entry}}
-        jurs = [r[0] for r in con.execute(
-            "SELECT jurisdiction FROM docs WHERE jurisdiction != '' "
-            "GROUP BY jurisdiction ORDER BY COUNT(*) DESC, 1")]
-        out = {"jurisdictions": {j: {**(e := tally("jurisdiction = ?", (j,))),
-                                     "in_corpus": True} for j in jurs}}
-        if con.execute("SELECT 1 FROM docs WHERE jurisdiction = '' LIMIT 1").fetchone():
-            out["unspecified"] = tally("jurisdiction = ?", ("",))
+            out = {"jurisdictions": {jurisdiction: entry}}
+            held = {jurisdiction}
+        else:
+            jurs = [r[0] for r in con.execute(
+                "SELECT jurisdiction FROM docs WHERE jurisdiction != '' "
+                "GROUP BY jurisdiction ORDER BY COUNT(*) DESC, 1")]
+            out = {"jurisdictions": {j: {**add_seed(tally("jurisdiction = ?", (j,)), j),
+                                         "in_corpus": True} for j in jurs}}
+            held = set(jurs)
+            if con.execute("SELECT 1 FROM docs WHERE jurisdiction = '' LIMIT 1").fetchone():
+                out["unspecified"] = add_seed(tally("jurisdiction = ?", ("",)), "")
+                held.add("")
+        out["seed_list"] = ({"measured": True, "source": seed["source"]} if seed["measured"]
+                            else {"measured": False, "reason": seed["reason"]})
+        if seed["measured"] and not jurisdiction:
+            # Seed entries for a jurisdiction that has no document at all: the case that most
+            # needs reporting (all stubs), and which `jurisdictions` (built from documents)
+            # cannot carry without inventing in_corpus entries.
+            only = {j: seed_block(j) for j in sorted(by_seed) if j not in held and j}
+            if only:
+                out["seed_only"] = only
+            # Entries that name no jurisdiction, with none from their group or the corpus,
+            # are reported as `unspecified` is: never filed under a blank name. (When some
+            # document is also unspecified, they ride on that entry's `seed`.)
+            if "" in by_seed and "" not in held:
+                out["seed_unspecified"] = seed_block("")
         return out
 
     def exists(self, doc_id: str) -> dict | None:

@@ -1698,3 +1698,17 @@ Behaviour changes a corpus can see, none of them a vector, chunk or ranking chan
 
 To adopt it (the exact lines are in `docs/semantic.md`, "Building the index in the image build"): run `corpus-fetch-semantic-model --write-manifest` once, commit
 `_meta/semantic-model.manifest.json`, add `semantic_backend`, `semantic_model` and `semantic_model_revision` to `corpus.yml`, and use the two-stage Dockerfile.
+
+### Unreleased — `coverage` reports a corpus's seed-list stubs in separate `seed` fields (corpus-toolkit#252)
+
+Nothing is required of a corpus, and nothing existing changes: `stubs`, `stub_share` and `totals` keep their meaning
+(stub document files) and their values. The response gains `seed_list`, a per-jurisdiction `seed`, `seed_only`, `seed_unspecified` and
+`totals.seed_entries` / `totals.seed_stubs`. A reader that ignores unknown keys is unaffected; one that
+sums `stubs` to get "everything stubbed" should read `seed.stubs` for a corpus that keeps stubs only in its seed list, and
+must not add the two for a corpus that keeps both. A corpus that declares no seed manifest, or whose manifest the toolkit
+cannot read, answers `seed_list.measured: false` with the reason and carries no `seed` field.
+
+If a corpus's spec says "share that is stubbed" and means the seed list, it can now cite `seed.stub_share` (option (a) of the
+issue). A corpus that wants a stub file per seed stub (option (b)) or a spec amendment (option (c)) needs no toolkit change.
+The first `coverage` call on a large seed list parses its files (about 2 s for 51 files); later calls use a cache keyed on
+each file's size and mtime.

@@ -984,6 +984,22 @@ class CorpusFramework:
         if raw.get("unspecified"):
             out["unspecified"] = raw["unspecified"]
         out["totals"] = {"documents": docs, "stubs": stubs, "total": docs + stubs}
+        seed_list = raw.get("seed_list")
+        if isinstance(seed_list, dict):
+            out["seed_list"] = seed_list
+            if seed_list.get("measured"):
+                # Seed counts are their own measure (entries in the seed list), never added
+                # to the document-file counts above: a stub kept in both places is two
+                # records of one instrument, and nothing here can match them.
+                sp = [p["seed"] for p in parts if isinstance(p.get("seed"), dict)] + \
+                     list((raw.get("seed_only") or {}).values()) + \
+                     ([raw["seed_unspecified"]] if raw.get("seed_unspecified") else [])
+                out["totals"]["seed_entries"] = sum(r["entries"] for r in sp)
+                out["totals"]["seed_stubs"] = sum(r["stubs"] for r in sp)
+        if raw.get("seed_only"):
+            out["seed_only"] = raw["seed_only"]
+        if raw.get("seed_unspecified"):
+            out["seed_unspecified"] = raw["seed_unspecified"]
         return {**out, **env}
 
     def _no_filtered_hits(self, query: str, doc_type: str | None, filters: dict) -> dict:
