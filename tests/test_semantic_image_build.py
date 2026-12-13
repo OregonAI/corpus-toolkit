@@ -518,3 +518,37 @@ def test_sentence_transformers_loads_a_directory_and_still_reports_the_models_re
     d = model_dir(tmp_path)
     e = embedders.make_embedder("sentence-transformers", 384, MODEL_ID, path=str(d))
     assert loaded == [str(d)] and e.model == MODEL_ID and e.revision == REV
+
+
+# ------------------------------------------------------------------------------- 4. the extra
+
+def _extras():
+    from pathlib import Path
+    try:
+        import tomllib
+    except ModuleNotFoundError:               # 3.10
+        import tomli as tomllib
+    return tomllib.loads((Path(__file__).resolve().parent.parent / "pyproject.toml")
+                         .read_text())["project"]["optional-dependencies"]
+
+
+def test_an_extra_builds_with_the_static_backend_at_exactly_the_tested_versions():
+    extra = _extras()["semantic-build"]
+    assert "numpy" in extra
+    pins = [r for r in extra if r.startswith("model2vec")]
+    assert len(pins) == 1 and pins[0].startswith("model2vec=="), \
+        "exactly what was tested, as the comments on the other extras require"
+
+
+def test_the_extra_the_template_installs_is_unchanged_and_needs_no_model2vec():
+    """Serving, with queries encoded elsewhere, must not need the static backend."""
+    assert _extras()["semantic"] == ["numpy"]
+
+
+def test_serving_never_imports_model2vec_when_the_encoder_is_remote():
+    import subprocess as sp
+    import sys as _sys
+    code = ("import sys; import corpus_toolkit.semantic.search as s, "
+            "corpus_toolkit.semantic.build, corpus_toolkit.semantic.fetch_model; "
+            "assert 'model2vec' not in sys.modules")
+    sp.run([_sys.executable, "-c", code], check=True)

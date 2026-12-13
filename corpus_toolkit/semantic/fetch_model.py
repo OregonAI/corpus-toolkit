@@ -48,6 +48,7 @@ and the sha256 of large files) and `GET /<id>/resolve/<commit>/<path>` (a file).
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import http.client
 import json
@@ -346,10 +347,19 @@ def _write(a, model: str, revision: str, manifest_path: Path, dest: Path, ua: st
     siblings = listing.get("siblings")
     if not (isinstance(siblings, list) and siblings):
         raise FetchModelError("the hub lists no files for that revision")
+    siblings = sorted(siblings, key=lambda s: str(s.get("rfilename")))
+    if a.include:
+        names = [str(s.get("rfilename")) for s in siblings]
+        unmatched = [p for p in a.include if not fnmatch.filter(names, p)]
+        if unmatched:
+            raise FetchModelError(f"--include {', '.join(unmatched)} matches no file the hub "
+                                  f"lists at {commit} (it lists: {', '.join(names)})")
+        siblings = [s for s in siblings
+                    if any(fnmatch.fnmatchcase(str(s.get("rfilename")), p) for p in a.include)]
     (dest / MODEL_MARKER).unlink(missing_ok=True)
     dest.mkdir(parents=True, exist_ok=True)
     files = {}
-    for s in sorted(siblings, key=lambda s: str(s.get("rfilename"))):
+    for s in siblings:
         name = _safe_name(s.get("rfilename"))
         size = s.get("size") if isinstance(s.get("size"), int) else None
         lfs = s.get("lfs") if isinstance(s.get("lfs"), dict) else {}
@@ -382,11 +392,19 @@ def main(argv=None) -> int:
                     "accepted and resolved to its commit")
     ap.add_argument("--manifest", help=f"checksum manifest (default _meta/{DEFAULT_MANIFEST_NAME} "
                     "beside the corpus.yml)")
+    ap.add_argument("--include", action="append", metavar="PATTERN",
+                    help="with --write-manifest: fetch and record only the files matching this "
+                    "pattern (repeatable; `*` crosses folders). A model repository carries files "
+                    "no loader reads, such as a second copy of the weights as ONNX; the manifest "
+                    "then says which are needed. Default: every file")
     ap.add_argument("--write-manifest", action="store_true",
                     help="create the manifest from what the hub serves, once. Never the "
                     "default; refuses to overwrite one")
     ap.add_argument("--endpoint", default=DEFAULT_ENDPOINT, help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
+    if a.include and not a.write_manifest:
+        ap.error("--include only applies with --write-manifest; a pinned fetch takes its file "
+                 "list from the manifest")
     a.endpoint = a.endpoint.rstrip("/")
     global _last_request
     _last_request = None

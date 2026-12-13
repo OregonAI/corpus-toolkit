@@ -499,3 +499,30 @@ def test_it_is_a_console_script_that_resolves():
     mod, _, attr = target.partition(":")
     import importlib
     assert callable(getattr(importlib.import_module(mod), attr))
+
+
+# ------------------------------------------------------------- only the files a model needs
+
+def test_include_limits_the_manifest_and_the_download_to_the_named_files(hub, tmp_path):
+    """A model repository carries files no loader reads (a second copy of the weights as
+    ONNX, a README). The manifest is the statement of what is needed, so only it is fetched
+    afterwards."""
+    assert run(hub, tmp_path, "--write-manifest", "--include", "config.json",
+               "--include", "sub/*") == 0
+    m = json.loads((tmp_path / "manifest.json").read_text())
+    assert sorted(m["files"]) == ["config.json", "sub/tokenizer.json"]
+    assert sorted(tree(tmp_path / "model")) == ["config.json", "sub/tokenizer.json"]
+    assert not any(p.endswith("model.safetensors") for p in hub.fetched())
+
+
+def test_an_include_that_matches_nothing_is_an_error_and_writes_nothing(hub, tmp_path, capsys):
+    assert run(hub, tmp_path, "--write-manifest", "--include", "model.safetensor") == 1
+    assert "model.safetensor" in capsys.readouterr().err
+    assert not (tmp_path / "manifest.json").exists()
+    assert hub.fetched() == []
+
+
+def test_include_without_write_manifest_is_a_usage_error(hub, tmp_path, capsys):
+    with pytest.raises(SystemExit) as e:
+        run(hub, tmp_path, "--include", "config.json")
+    assert e.value.code == 2
