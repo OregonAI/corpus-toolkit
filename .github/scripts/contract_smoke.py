@@ -1045,11 +1045,11 @@ def check_build_stage_extras(extras: list[str], pyproject: Path) -> list[str]:
     packages verified, for the log; nothing named, nothing checked.
     """
     import importlib.metadata as md
-    import tomllib
 
     if not extras:
         return []
-    declared = tomllib.loads(pyproject.read_text(encoding="utf-8")) \
+    # _read_toml, not `import tomllib`: tomllib is 3.11+ and 3.10 is in the test matrix.
+    declared = _read_toml(pyproject) \
         .get("project", {}).get("optional-dependencies", {})
     verified: list[str] = []
     for extra in extras:
