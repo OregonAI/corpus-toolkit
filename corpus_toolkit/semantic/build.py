@@ -435,7 +435,9 @@ def provenance_mismatches(cfg, meta: dict) -> list[str]:
     return out
 
 
-def main() -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
+    """The console script's parser, reachable without running a build (the recipe in
+    docs/semantic.md is tested against it)."""
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", default="_meta/corpus.yml")
@@ -452,7 +454,11 @@ def main() -> int:
     ap.add_argument("--out", help="artifact directory (default _meta/embeddings; the "
                                   "serve-time CORPUS_EMBEDDINGS_DIR is not read); use "
                                   "when that path already holds a different artifact")
-    a = ap.parse_args()
+    return ap
+
+
+def main() -> int:
+    a = build_arg_parser().parse_args()
     if a.check:
         return check(a.config, a.out)
     return build(a.config, a.backend, a.limit, a.dim, a.model, a.out, a.model_path)

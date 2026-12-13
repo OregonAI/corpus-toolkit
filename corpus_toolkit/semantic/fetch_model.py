@@ -378,7 +378,9 @@ def _write(a, model: str, revision: str, manifest_path: Path, dest: Path, ua: st
 
 # ------------------------------------------------------------------------------------ the CLI
 
-def main(argv=None) -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
+    """The console script's parser, reachable without fetching (the recipe in
+    docs/semantic.md is tested against it)."""
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dest", required=True, help="directory to fill; load the model from it "
@@ -401,6 +403,11 @@ def main(argv=None) -> int:
                     help="create the manifest from what the hub serves, once. Never the "
                     "default; refuses to overwrite one")
     ap.add_argument("--endpoint", default=DEFAULT_ENDPOINT, help=argparse.SUPPRESS)
+    return ap
+
+
+def main(argv=None) -> int:
+    ap = build_arg_parser()
     a = ap.parse_args(argv)
     if a.include and not a.write_manifest:
         ap.error("--include only applies with --write-manifest; a pinned fetch takes its file "
