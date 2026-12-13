@@ -50,7 +50,9 @@ concurrency:
 jobs:
   corpus-end-to-end:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # 15 min before the template's image build ran here; its model fetch (129 MB, one step
+    # bounded at 15 min by contract_smoke.step_timeout) needs the room.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -78,8 +80,11 @@ jobs:
       # server and calls tools through the SDK's tool manager. Installing without it
       # would skip step 5 entirely — which is the only step that would have caught the
       # two graph bugs.
+      # `semantic-build` is the extra the template's image build stage installs (it brings
+      # model2vec); the gate runs that stage's `corpus-build-semantic-index`, so it needs it
+      # and checks it is there (contract_smoke.check_build_stage_extras).
       - name: Install the candidate ref
-        run: pip install -e "./toolkit[mcp,test]" "${{ matrix.mcp-spec }}"
+        run: pip install -e "./toolkit[mcp,test,semantic-build]" "${{ matrix.mcp-spec }}"
       - name: A real corpus must validate and serve every mandatory contract tool
         run: |
           python3 -c "from corpus_toolkit.mcp import sdk; print('mcp', sdk.sdk_version(), 'major', sdk.SDK_MAJOR)"

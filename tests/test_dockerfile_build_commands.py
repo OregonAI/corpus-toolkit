@@ -254,3 +254,149 @@ def test_run_followed_by_a_tab_is_not_skipped_in_silence(tmp_path):
     run, _ = gate.dockerfile_build_commands(d)
 
     assert run == ['python3 -c "import corpus_toolkit.mcp.server"']
+
+
+# ---------------------------------------------------------------------------------------
+# The template's image build now FETCHES a model and BUILDS an index (corpus-template#55,
+# corpus-toolkit#256). The gate must run those lines for real: install what the build stage
+# installs, give the absolute paths a writable home, and give a 129 MB download a real
+# timeout. Nothing may be skipped without a name and a reason.
+
+EMBEDDINGS_DOCKERFILE = """\
+FROM python:3.12-slim AS embeddings
+RUN apt-get update && apt-get install -y --no-install-recommends git && \\
+    rm -rf /var/lib/apt/lists/*
+WORKDIR /repo
+COPY requirements.txt .
+RUN pip install --no-cache-dir "$(sed -n 's/^\\(corpus-toolkit\\)\\[[^]]*\\] @/\\1[semantic-build] @/p' requirements.txt)"
+COPY _meta/corpus.yml _meta/semantic-model.manifest.json _meta/
+RUN corpus-fetch-semantic-model --dest /model
+COPY . .
+RUN corpus-build-semantic-index --config _meta/corpus.yml --model-path /model --out /embeddings
+
+FROM python:3.12-slim
+WORKDIR /repo
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
+COPY --from=embeddings /embeddings /embeddings
+RUN python3 -c "\\
+import json; \\
+from corpus_toolkit import config as config_mod, index; \\
+n = json.load(open('/embeddings/meta.json'))['n_documents']; \\
+assert n >= 0" \\
+ && python3 -c "import corpus_toolkit.mcp.server" \\
+ && corpus-mcp-serve --help >/dev/null
+CMD ["corpus-mcp-serve"]
+"""
+
+
+def _embeddings_steps(tmp_path):
+    d = tmp_path / "Dockerfile"
+    d.write_text(EMBEDDINGS_DOCKERFILE)
+    return gate.dockerfile_build_commands(d)
+
+
+def test_the_fetch_and_build_steps_are_extracted_in_order(tmp_path):
+    run, _ = _embeddings_steps(tmp_path)
+    assert run[0] == "corpus-fetch-semantic-model --dest /model"
+    assert run[1].startswith("corpus-build-semantic-index ") and "--out /embeddings" in run[1]
+
+
+def test_absolute_output_paths_are_moved_under_a_scratch_root_everywhere(tmp_path):
+    run, _ = _embeddings_steps(tmp_path)
+    root = tmp_path / "image-root"
+
+    moved, mapping = gate.move_absolute_paths_under(run, root)
+
+    assert mapping == {"/model": str(root / "model"), "/embeddings": str(root / "embeddings")}
+    assert moved[0] == f"corpus-fetch-semantic-model --dest {root}/model"
+    assert f"--model-path {root}/model" in moved[1] and f"--out {root}/embeddings" in moved[1]
+    payload = next(s for s in moved if "meta.json" in s)
+    assert f"open('{root}/embeddings/meta.json')" in payload, \
+        "the final stage's check reads the path the build stage wrote"
+    joined = "\n".join(moved)
+    assert " /model" not in joined and " /embeddings" not in joined and "'/embeddings" not in joined
+
+
+def test_steps_with_no_absolute_output_path_are_left_alone(tmp_path):
+    d = tmp_path / "Dockerfile"
+    d.write_text(TEMPLATE_DOCKERFILE)
+    run, _ = gate.dockerfile_build_commands(d)
+
+    moved, mapping = gate.move_absolute_paths_under(run, tmp_path / "root")
+
+    assert moved == run and mapping == {}
+
+
+def test_a_path_that_only_looks_like_an_output_path_is_not_rewritten(tmp_path):
+    steps = ["corpus-fetch-semantic-model --dest /model",
+             "python3 -c \"import json; json.load(open('/embeddings-old/x')); print('a/model')\""]
+    moved, _ = gate.move_absolute_paths_under(steps, tmp_path / "r")
+    assert "/embeddings-old/x" in moved[1] and "a/model" in moved[1]
+
+
+def test_the_download_step_gets_a_timeout_that_fits_129_mb_and_the_rest_keep_300():
+    assert gate.step_timeout("corpus-fetch-semantic-model --dest /x") >= 900
+    assert gate.step_timeout("corpus-build-semantic-index --out /x") == 300
+    assert gate.step_timeout("corpus-mcp-serve --help >/dev/null") == 300
+
+
+def _pyproject(tmp_path, extras):
+    p = tmp_path / "pyproject.toml"
+    body = "[project]\nname='x'\nversion='1'\n[project.optional-dependencies]\n"
+    for k, v in extras.items():
+        body += f"{k} = {v!r}\n".replace("'", '"')
+    p.write_text(body)
+    return p
+
+
+def test_extras_the_build_stage_installs_are_found_in_the_skipped_pip_step(tmp_path):
+    _, skipped = _embeddings_steps(tmp_path)
+    assert gate.extras_named_by_pip_steps(skipped) == ["semantic-build"]
+
+
+def test_a_build_stage_extra_whose_package_is_missing_fails_the_gate_by_name(
+        tmp_path, monkeypatch):
+    import importlib.metadata as md
+    pp = _pyproject(tmp_path, {"semantic-build": ["numpy", "model2vec==0.8.2"]})
+    real = md.version
+
+    def version(name):
+        if name == "model2vec":
+            raise md.PackageNotFoundError(name)
+        return real(name)
+
+    monkeypatch.setattr(md, "version", version)
+    with pytest.raises(gate.GateFailure, match=r"model2vec.*semantic-build|semantic-build.*model2vec"):
+        gate.check_build_stage_extras(["semantic-build"], pp)
+
+
+def test_a_build_stage_extra_installed_at_another_version_fails_the_gate(tmp_path, monkeypatch):
+    import importlib.metadata as md
+    pp = _pyproject(tmp_path, {"semantic-build": ["numpy", "model2vec==0.8.2"]})
+    real = md.version
+    monkeypatch.setattr(md, "version", lambda n: "0.1.0" if n == "model2vec" else real(n))
+    with pytest.raises(gate.GateFailure, match="0.8.2"):
+        gate.check_build_stage_extras(["semantic-build"], pp)
+
+
+def test_a_build_stage_extra_the_toolkit_does_not_declare_fails_the_gate(tmp_path):
+    pp = _pyproject(tmp_path, {"semantic": ["numpy"]})
+    with pytest.raises(gate.GateFailure, match="semantic-build"):
+        gate.check_build_stage_extras(["semantic-build"], pp)
+
+
+def test_no_extra_named_checks_nothing_and_says_so(tmp_path):
+    pp = _pyproject(tmp_path, {"semantic": ["numpy"]})
+    assert gate.check_build_stage_extras([], pp) == []
+
+
+def test_the_release_gate_installs_the_extra_the_build_stage_uses():
+    import yaml
+    wf = yaml.safe_load((_GATE.parent.parent / "workflows" / "release-gate.yml").read_text())
+    steps = wf["jobs"]["corpus-end-to-end"]["steps"]
+    install = next(s for s in steps if "pip install" in str(s.get("run", "")))
+    assert "semantic-build" in install["run"]
+    assert wf["jobs"]["corpus-end-to-end"]["timeout-minutes"] >= 25, \
+        "a 900 s download must fit inside the job"

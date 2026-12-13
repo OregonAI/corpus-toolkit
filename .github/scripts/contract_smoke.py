@@ -974,6 +974,109 @@ def dockerfile_build_commands(dockerfile: Path) -> tuple[list[str], list[str]]:
     return to_run, skipped
 
 
+# Flags whose value is a directory the command writes or reads, and which a Dockerfile spells
+# as an absolute path at the container's root (`/model`, `/embeddings`). A runner cannot write
+# there, and the gate must not need root to run the template's own build.
+_PATH_FLAGS = re.compile(r"--(?:dest|out|model-path)(?:=|\s+)(/[^\s\"']+)")
+
+# The model fetch is ~129 MB from the hub, paced like every other fetch of the toolkit, with
+# its own retries (docs/semantic.md "How the fetch behaves"). Every other step is local.
+_DEFAULT_STEP_TIMEOUT = 300
+_FETCH_STEP_TIMEOUT = 900
+
+
+def move_absolute_paths_under(steps: list[str], root: Path) -> tuple[list[str], dict[str, str]]:
+    """Give the absolute directories the build steps write a writable home.
+
+    Every absolute path a step passes as `--dest`, `--out` or `--model-path` is replaced, in
+    EVERY step (the final stage's check reads what the build stage wrote), by the same path
+    under `root`. Nothing else about a step changes, so what runs is what the Dockerfile
+    says. Returns the steps and the mapping, which the caller prints.
+
+    Whole path components only: `/embeddings` does not touch `/embeddings-old` or
+    `a/embeddings`.
+    """
+    mapping: dict[str, str] = {}
+    for step in steps:
+        for m in _PATH_FLAGS.finditer(step):
+            path = m.group(1).rstrip("/")
+            if path:
+                mapping.setdefault(path, str(root / path.lstrip("/")))
+    moved = []
+    for step in steps:
+        for old, new in mapping.items():
+            step = re.sub(r"(?<![\w./-])" + re.escape(old) + r"(?![\w.-])",
+                          lambda _m, new=new: new, step)
+        moved.append(step)
+    return moved, mapping
+
+
+def step_timeout(step: str) -> int:
+    """Seconds a build step may run: the model download gets the time 129 MB needs on a slow
+    runner; the rest stay at 300, which still bounds a step that blocks."""
+    return _FETCH_STEP_TIMEOUT if step.startswith("corpus-fetch-semantic-model") else _DEFAULT_STEP_TIMEOUT
+
+
+def extras_named_by_pip_steps(skipped: list[str]) -> list[str]:
+    """The extras of the toolkit that a Dockerfile's `pip install` steps ask for, in order.
+
+    The pip step itself is not run (the workflow installs the candidate), so what it would
+    have installed is checked instead. A bracket group written as a regex character class
+    (`\\[[^]]*\\]`) is not an extra; a literal `[semantic-build]` is, whether it stands in an
+    install argument or in the replacement of the `sed` that rewrites requirements.txt.
+    """
+    found: list[str] = []
+    for step in skipped:
+        if not step.startswith(("pip install", "pip3 install")):
+            continue
+        for m in re.finditer(r"(?<!\\)\[([A-Za-z][\w.,-]*)\]", step):
+            for extra in m.group(1).split(","):
+                if extra not in found:
+                    found.append(extra)
+    return found
+
+
+def check_build_stage_extras(extras: list[str], pyproject: Path) -> list[str]:
+    """Each extra a build stage installs must be declared and its packages installed here.
+
+    The gate runs the stage's commands in THIS environment, so a command that needs
+    `model2vec` (the `semantic-build` extra) would fail with an ImportError that looks like a
+    toolkit defect. Fail instead by naming the extra and the install line. Returns the
+    packages verified, for the log; nothing named, nothing checked.
+    """
+    import importlib.metadata as md
+    import tomllib
+
+    if not extras:
+        return []
+    declared = tomllib.loads(pyproject.read_text(encoding="utf-8")) \
+        .get("project", {}).get("optional-dependencies", {})
+    verified: list[str] = []
+    for extra in extras:
+        if extra not in declared:
+            raise GateFailure(
+                f"the template's build stage installs extra {extra!r}, which pyproject.toml "
+                f"does not declare (it has {sorted(declared)}). pip only warns, so the image "
+                f"would build without what the extra carries.")
+        for req in declared[extra]:
+            m = re.match(r"\s*([A-Za-z0-9_.-]+)\s*(?:==\s*([\w.]+))?", req)
+            name, pin = m.group(1), m.group(2)
+            try:
+                got = md.version(name)
+            except md.PackageNotFoundError:
+                raise GateFailure(
+                    f"the template's build stage installs extra {extra!r}, which brings "
+                    f"{req!r}, and it is not installed here. Install the candidate with "
+                    f"`pip install -e \"./toolkit[mcp,test,{extra}]\"` so the gate can run "
+                    f"the stage's commands.") from None
+            if pin and got != pin:
+                raise GateFailure(
+                    f"extra {extra!r} pins {name}=={pin} but {got} is installed here; the "
+                    f"gate would not be running the stage the image builds.")
+            verified.append(f"{name}=={got}")
+    return verified
+
+
 def check_template_build_commands(dest: Path, template: Path) -> None:
     """Run corpus-template's own build-time commands against the candidate toolkit.
 
@@ -1005,14 +1108,36 @@ def check_template_build_commands(dest: Path, template: Path) -> None:
 
     to_run, skipped = dockerfile_build_commands(dest / "Dockerfile")
     for step in skipped:
-        say(f"  skipped (container-only): {step}")
+        reason = ("the candidate toolkit is installed by the workflow; the extras it names "
+                  "are verified below" if step.startswith(("pip install", "pip3 install"))
+                  else "container-only")
+        say(f"  skipped ({reason}): {step}")
+    pyproject = Path(__file__).resolve().parent.parent.parent / "pyproject.toml"
+    extras = extras_named_by_pip_steps(skipped)
+    verified = check_build_stage_extras(extras, pyproject)
+    if extras:
+        say(f"  build-stage extras {extras} verified installed: {verified}")
+    else:
+        say("  no build-stage extra named; nothing further to install")
+    # /model and /embeddings are at the container's root, which a runner cannot write. Move
+    # them, in every step, under a scratch root OUTSIDE the corpus checkout (an index inside
+    # the tree would make `git status` dirty, the very thing the Dockerfile avoids).
+    image_root = dest.parent / "image-root"
+    to_run, moved = move_absolute_paths_under(to_run, image_root)
+    for old, new in moved.items():
+        say(f"  absolute path {old} -> {new} (a runner cannot write the container's root)")
     for step in to_run:
         say(f"  running: {step}")
         # Bounded: `_RUNNABLE_PREFIXES` admits any `corpus-*` console script, and one that
         # blocks (a server, a network fetch) would hang the gate until the job's cap,
-        # losing every step after it.
-        proc = subprocess.run(step, shell=True, cwd=dest, capture_output=True, text=True,
-                              timeout=300)
+        # losing every step after it. The model fetch has the longer bound its download needs.
+        limit = step_timeout(step)
+        try:
+            proc = subprocess.run(step, shell=True, cwd=dest, capture_output=True, text=True,
+                                  timeout=limit)
+        except subprocess.TimeoutExpired:
+            raise GateFailure(
+                f"the template's own build command did not finish in {limit} s:\n    {step}") from None
         if proc.returncode != 0:
             tail = (proc.stderr or proc.stdout).strip().splitlines()[-6:]
             raise GateFailure(
