@@ -112,7 +112,7 @@ def test_search_finds_a_document_and_keeps_the_hit_shape(corpus):
     hits = fw(corpus).search_corpus("appropriate water permit", limit=5)
     # The document holding all three words first; ors-2.020 holds only "permit", and now
     # follows it as a partial hit (see test_search_question_queries.py).
-    assert [h["id"] for h in hits][0] == "ors-1.010"
+    assert [h["id"] for h in hits] == ["ors-1.010", "ors-2.020"]
     assert set(hits[0]) == {"id", "title", "citation", "doc_type",
                             "issuing_body", "path", "snippet"}
 
