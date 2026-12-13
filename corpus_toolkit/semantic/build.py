@@ -60,6 +60,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -211,7 +212,9 @@ def content_record(cfg) -> dict | None:
                        the same state. Clean at build and equal at serve means the tracked
                        tree is HEAD's, byte for byte.
       content_listing  digest of every content file's path and size, for what git does not
-                       list: a file the corpus's .gitignore hides.
+                       list: a file the corpus's .gitignore hides. Size, not mtime: an
+                       ignored file edited to the same size goes unseen (documented), and an
+                       mtime would not survive the copy between image stages.
 
     The server trusts the recorded fingerprint only when BOTH equal what it sees now; any
     difference, or a record that was never written, sends it back to hashing. An image never
@@ -223,6 +226,12 @@ def content_record(cfg) -> dict | None:
         state = repo_state(cfg.root, ttl_seconds=0)
         head, _, status = state.partition(":")
         if not head or status != _CLEAN_STATUS:
+            return None
+        # `repo_state` ignores git's exit codes: a `status` that failed (an unreadable index)
+        # prints nothing and so looks clean. Ask again and require success and silence.
+        st = subprocess.run(["git", "status", "--porcelain"], cwd=cfg.root,
+                            capture_output=True, text=True)
+        if st.returncode != 0 or st.stdout:
             return None
         h = hashlib.sha256()
         for p in content_files(cfg):
@@ -368,7 +377,8 @@ def build(config_path: str, backend=None, limit=None, dim=384, model=None,
         "backend": emb.name,
         "model": getattr(emb, "model", None),
         # The hub commit the model was loaded at, when the backend can know it; null when it
-        # cannot (hashing, a local directory, a remote encoder). Never invented.
+        # cannot (hashing, a local directory without the fetch command's marker, a remote encoder).
+        # Never invented.
         "model_revision": getattr(emb, "revision", None),
         "dim": int(emb.dim),
         "granularity": "chunk",

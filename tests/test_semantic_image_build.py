@@ -152,6 +152,15 @@ def test_a_directory_that_is_not_a_git_checkout_records_nothing(tmp_path):
     assert verdict(cfg) == {"state": "current", "determined": "computed"}
 
 
+def test_a_git_that_cannot_read_its_index_records_nothing(corpus):
+    """`rev-parse` still answers with a truncated index while `status` fails and prints
+    nothing, which reads as a clean tree. A status that did not succeed vouches for nothing."""
+    (root_of(corpus) / ".git" / "index").write_bytes(b"garbage")
+    built(corpus)
+    assert "content_state" not in meta_of(corpus)
+    assert build_mod.content_record(config_mod.load(corpus)) is None
+
+
 def test_a_limited_build_records_nothing(corpus):
     """The record says the fingerprint is the whole content's; a --limit one hashes a subset."""
     built(corpus, limit=1)
@@ -626,14 +635,41 @@ def test_an_encoder_serving_another_model_leaves_a_static_index_to_load_in_proce
         srv.server_close()
 
 
-def test_an_unreachable_encoder_is_a_retried_outage_not_a_silent_in_process_load(
+def test_an_encoder_that_names_no_model_is_not_taken_for_the_artifacts_model(
         corpus, monkeypatch):
+    model2vec_artifact(corpus, monkeypatch)
+    fake_model2vec(monkeypatch, loaded := [])
+    srv, url = _encoder(None)
+    try:
+        monkeypatch.setenv("CORPUS_SEMANTIC_ENCODER_URL", url)
+        ix = search_mod.SemanticIndex(corpus.parent / "embeddings")
+        assert ix.available(), ix.status()
+        assert loaded == [MODEL_ID], "an unnamed model is not 'exactly this model'"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_an_unreachable_encoder_leaves_a_static_index_to_load_in_process_as_before(
+        corpus, monkeypatch):
+    """A corpus that adopts the release and changes nothing behaves as after #258: a static
+    index with the URL set loaded in-process then, and still does when the encoder is down."""
     model2vec_artifact(corpus, monkeypatch)
     fake_model2vec(monkeypatch, loaded := [])
     monkeypatch.setenv("CORPUS_SEMANTIC_ENCODER_URL", "http://127.0.0.1:9")
     ix = search_mod.SemanticIndex(corpus.parent / "embeddings")
+    assert ix.available(), ix.status()
+    assert loaded == [MODEL_ID]
+
+
+def test_an_unreachable_encoder_and_no_model2vec_is_a_retried_outage(corpus, monkeypatch):
+    """The lean serving image: nothing to fall back to, so it reports and retries."""
+    model2vec_artifact(corpus, monkeypatch)
+    monkeypatch.setitem(sys.modules, "model2vec", None)        # `import model2vec` fails
+    monkeypatch.setenv("CORPUS_SEMANTIC_ENCODER_URL", "http://127.0.0.1:9")
+    ix = search_mod.SemanticIndex(corpus.parent / "embeddings")
     assert not ix.available()
-    assert ix.status()["retrying"] is True and loaded == []
+    assert ix.status()["retrying"] is True
 
 
 def test_the_build_never_encodes_through_a_remote_encoder_for_the_static_backend(

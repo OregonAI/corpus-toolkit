@@ -12,6 +12,7 @@ and was reachable by exactly one corpus.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -240,6 +241,15 @@ def _probe_timeout() -> float:
     return v if v > 0 else 5.0
 
 
+def _importable(name: str) -> bool:
+    if name in sys.modules:
+        return sys.modules[name] is not None
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
 def make_embedder(backend, dim, model=None, path=None, serving=False):
     """Build the embedder for a backend. `model` is honoured so the serve side
     reconstructs the SAME model the artifact was built with. `path` is a directory holding
@@ -250,8 +260,9 @@ def make_embedder(backend, dim, model=None, path=None, serving=False):
     CORPUS_SEMANTIC_ENCODER_URL is set and that encoder serves exactly this model, encode
     queries there, so the serving container needs neither the model nor the model2vec package
     (corpus-toolkit#256). An encoder serving another model leaves the static model to load
-    in-process, as it always did; an encoder that cannot be reached is an outage the serve
-    side retries, not a reason to load a model the image may not carry. A BUILD never encodes
+    in-process, as it always did; an encoder that cannot be reached does the same (a corpus that
+    changes nothing behaves as before; an image without the package fails the load and the serve
+    side retries it). A BUILD never encodes
     through the encoder for this backend: the URL is a serve-time setting."""
     if backend == "hashing":
         return HashingEmbedder(dim=dim, model=model or "hashing-ngram-v1")
@@ -259,9 +270,19 @@ def make_embedder(backend, dim, model=None, path=None, serving=False):
         url = os.environ.get("CORPUS_SEMANTIC_ENCODER_URL") if serving else None
         if url:
             try:
-                return RemoteEmbedder(url, model or DEFAULT_M2V, probe_timeout=_probe_timeout())
-            except ValueError as e:
-                if not getattr(e, "model_mismatch", False):
+                remote = RemoteEmbedder(url, model or DEFAULT_M2V, probe_timeout=_probe_timeout())
+                if remote.model:
+                    return remote
+                # "Serves exactly this model" needs the encoder to say which one it serves.
+                err = ValueError(f"encoder at {remote.url} does not name its model")
+                err.model_mismatch = True
+                raise err
+            except Exception as e:                             # noqa: BLE001
+                # Another model, or an encoder that cannot be reached or understood: where the
+                # package is installed the static model loads in-process, as it did before the
+                # encoder could serve it. A lean image has no package to fall back to, so the
+                # encoder's failure stands and the serve side retries it as an outage.
+                if not getattr(e, "model_mismatch", False) and not _importable("model2vec"):
                     raise
         return Model2VecEmbedder(model, path)
     if backend == "sentence-transformers":

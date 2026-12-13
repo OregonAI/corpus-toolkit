@@ -8,7 +8,7 @@ Release notes for `corpus-toolkit`, the shared platform every OregonAI corpus pi
 
 `meta.json` gains `model_revision`: the Hugging Face commit the model was loaded at, when the backend can know it (the
 `model2vec` and `sentence-transformers` backends read it from the local hub cache), and `null` when it cannot (the
-`hashing` backend, a model loaded from a local directory), never a guess. `backend`, `model`, `chunk_chars` and
+`hashing` backend, a model loaded from a local directory that is not a `corpus-fetch-semantic-model` result, which carries its verified revision in a `corpus-model.json` marker), never a guess. `backend`, `model`, `chunk_chars` and
 `chunk_overlap` were already recorded. `fingerprint` is unchanged and still covers content only: its value for unchanged
 content is frozen (a test pins it to the v1.40.2 value), because every index in service carries it.
 
@@ -62,7 +62,7 @@ the path used to be passed as the model, so a `sentence-transformers` index serv
 
 **A static-model index is served through the shared encoder when one is configured.** With `CORPUS_SEMANTIC_ENCODER_URL` set, a `model2vec` artifact now encodes queries at that encoder when it
 serves exactly the artifact's model, so the serving image needs neither the weights nor `model2vec` (before, only `sentence-transformers` artifacts could use it and
-a `model2vec` one always loaded in-process). An encoder serving another model leaves the in-process load as before; an unreachable one is a retried outage. A build never encodes remotely for this backend.
+a `model2vec` one always loaded in-process). An encoder serving another model leaves the in-process load as before; an unreachable one does the same where `model2vec` is installed, and is a retried outage only in an image without it. A build never encodes remotely for this backend.
 
 **`corpus-toolkit[semantic-build]`**: `numpy` and `model2vec==0.8.2` (exactly the version tested), for an image's build stage. The `semantic` extra the template installs is unchanged
 (`numpy`), and a test pins that serving, building and fetching never import `model2vec` at import time.
