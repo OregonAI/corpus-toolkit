@@ -56,7 +56,8 @@ corpus configures no `semantic_search_module`. `limit` is capped at 40.
   `shall`, `not`, `no`, `any`, `all`) follow, then documents holding SOME of those words, ranked by
   bm25. A hit that does not hold all of them carries `terms_matched` and `terms_total` (counts of the
   non-stop query words); a hit with no such keys holds every word. A query of only stop words searches
-  them. The keys appear only on partial hits, so a query whose all-words result fills the limit returns
+  them. The keys appear only on partial hits, and partial hits are added only when fewer than `limit` all-words
+  hits exist (in every mode), so a query whose all-words result fills the limit returns
   exactly the shape it always did. Additive; the contract stays v1.
 - **A stub is never a hit** (corpus-toolkit#213, ADR-0017): a document with
   `content_mode: stub` holds no text, so it is excluded from both rankers and from

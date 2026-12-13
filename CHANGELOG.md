@@ -12,15 +12,18 @@ all-words query still runs first and its hits keep their bm25 order. When they d
 with documents holding every word that is not a common English function word (a fixed list of articles, prepositions,
 pronouns, auxiliaries and wh-words; `may`, `shall`, `must`, `not`, `no`, `any`, `all` stay), then with documents holding
 some of those words, ranked by bm25. A hit that does not hold all of them carries `terms_matched` and `terms_total`; one
-that does carries neither key, so a search whose all-words result fills the limit is byte-identical to before. A query of
+that does carries neither key. The extension runs only when the all-words hits number fewer than the `limit` the
+caller asked for, also under `hybrid` (whose larger internal pool does not widen it), so a search whose all-words
+result fills the limit takes the same keyword candidates as before. A query of
 only stop words searches them. Stubs, filters and the quoting of query text are unchanged; `search` is the only reader of
 the FTS index, so `resolve_citation`, `coverage` and the counts are untouched. Additive, contract v1; no rebuild, no
 config key. See MIGRATION.md for what a corpus's tests should expect.
 
-Measured on the two corpora with a labelled question set (top 5, question as typed): the keyword leg alone went from 3/87
-to 66/87 (a Minnesota/Oregon/Washington/Wisconsin career-and-technical-education corpus) and from 5/76 to 57/76
-(states-government-it); the hybrid leg from 54/87 to 75/87 and from 62/76 to 70/76. The keyword leg's p50 / p95 went from
-3.5 / 13.5 ms to 5.3 / 15.0 ms on the larger corpus.
+Measured on the two corpora with a labelled question set (top 5, question as typed), the unmodified code against this
+change: the keyword leg alone went from 8/87 to 66/87 (a Minnesota/Oregon/Washington/Wisconsin career-and-technical-education
+corpus) and from 12/76 to 57/76 (states-government-it); the hybrid leg went from 66/87 to 75/87 and stayed at 70/76. The
+keyword leg's `_fts_rows` p50 / p95 went from 1.4 / 3.9 ms to 5.1 / 14.9 ms on the larger corpus (about 3.5x; the question
+fallback reads more rows, and it is still milliseconds).
 
 ### Added — an embeddings index records what it was built from, the server says whether it matches the content, and corpus.yml names the model (corpus-toolkit#257, step 1 of #256)
 

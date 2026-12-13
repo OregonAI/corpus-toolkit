@@ -537,8 +537,9 @@ returned `[]` and a hybrid search was effectively the semantic leg alone. Now, w
 holding every word do not fill `limit`, the list is extended: first with documents holding every
 word that is not a common English function word, then with documents holding some of them, ranked
 by bm25. A partial hit carries two new integer keys, `terms_matched` and `terms_total`; a hit
-holding every word has neither key, so a search whose every-word result fills the limit is
-byte-identical to before.
+holding every word has neither key. The extension runs only when the every-word hits number fewer than
+`limit`, in every mode, so a search whose every-word result fills the limit gets the same keyword candidates
+as before; under `hybrid` the fused order still depends on the semantic leg, as it always did.
 
 What to check in a corpus. A test or evaluation that treated "search returned fewer than N hits" or
 "returned nothing" as the signal that a term is absent from the corpus is now wrong: it returns the
@@ -548,7 +549,7 @@ A keyword-leg baseline recorded against the old behaviour will improve; refresh 
 corpus's own process says (for ERF-shaped eval scripts, `--write-baseline`).
 
 Words that stay in the query: `may`, `shall`, `must`, `not`, `no`, `any`, `all`, `only`, `other`,
-`such`, `except`, `unless` -- they are meaningful in legal text. A query of only stop words
+`such`, `each`, `should`, `except`, `unless` -- they are meaningful in legal text. A query of only stop words
 searches them.
 
 ### Unreleased — a `plugins.issuing_body_profiles` file that cannot be read fails your CI (corpus-toolkit#150)
