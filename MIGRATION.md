@@ -1675,3 +1675,24 @@ plugins:
 the field) when the artifact says otherwise. An index built before this release has `backend`, `model` and the chunking, so it
 passes the check when they match what you name; it has no `model_revision`, which is only informational. A corpus that serves a
 custom `semantic_search_module` of its own is unaffected.
+
+### Unreleased — build the index in the image build, pin the model, skip the start-up hash (corpus-toolkit#256)
+
+**Nothing is required.** A corpus that takes the release and changes nothing builds, checks, serves and reports as after #257, except that
+`corpus_overview().semantic.index` (itself new since #257) says `determined: "computed"` beside `current` / `stale`. An index without the new
+`meta.json` fields loads. New public names, one per line:
+
+* `plugins.semantic_model_revision` in `_meta/corpus.yml` (and `CorpusConfig.semantic_model_revision`): a full commit hash of `semantic_model`; a build at another revision, or one it cannot name, writes nothing; `--check` fails an index that does not record it.
+* `meta.json` fields `content_state` and `content_listing` (written only from a clean git checkout, whole-corpus build); `semantic.index.determined` = `recorded` | `computed`.
+* `build.content_record(cfg)`, `build.pinned_revision(cfg, backend, model)`, `build.build_arg_parser()`, `build.build(..., model_path=None)`, `corpus-build-semantic-index --model-path DIR`.
+* The console script `corpus-fetch-semantic-model` (`corpus_toolkit.semantic.fetch_model:main`, `build_arg_parser`, `load_manifest`, `DEFAULT_MANIFEST_NAME`, `DEFAULT_ENDPOINT`), its manifest `_meta/semantic-model.manifest.json`, and the marker `corpus-model.json` (`embedders.MODEL_MARKER`, `embedders.revision_from_dir`).
+* `embedders.make_embedder(backend, dim, model=None, path=None, serving=False)`, `Model2VecEmbedder(model, path)`, `SentenceTransformerEmbedder(model, path)`.
+* The extra `corpus-toolkit[semantic-build]` (`numpy`, `model2vec==0.8.2`).
+
+Behaviour changes a corpus can see, none of them a vector, chunk or ranking change:
+
+* `CORPUS_SEMANTIC_MODEL_PATH` now also applies to a `model2vec` artifact, and for either backend the server reports the model's id as `encoder_model`, not the path (it reported the path for `sentence-transformers`). With an encoder URL set, the encoder's model-id check no longer sees the path instead of the id.
+* **A `model2vec` artifact served with `CORPUS_SEMANTIC_ENCODER_URL` set now encodes queries at that encoder when it serves exactly the artifact's model.** Before it always loaded the model in the serving process. If the encoder serves another model the in-process load is unchanged; if it is unreachable and the `model2vec` package is installed it still loads in-process, as before. Only an image without the package (the lean serving image this exists for) reports the encoder outage and retries. A corpus that changes nothing behaves as after #258.
+
+To adopt it (the exact lines are in `docs/semantic.md`, "Building the index in the image build"): run `corpus-fetch-semantic-model --write-manifest` once, commit
+`_meta/semantic-model.manifest.json`, add `semantic_backend`, `semantic_model` and `semantic_model_revision` to `corpus.yml`, and use the two-stage Dockerfile.

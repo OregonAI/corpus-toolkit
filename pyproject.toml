@@ -66,6 +66,18 @@ test = ["pytest", "numpy",
 # holds vectors and does one matmul against them. Keeping this extra to numpy is what makes
 # a corpus image ~50 MiB of dependency instead of ~2.5 GiB of CUDA wheel.
 semantic = ["numpy"]
+# BUILDING AN INDEX WITH THE STATIC BACKEND (`--backend model2vec`, corpus-toolkit#256): what a
+# corpus's image build stage installs, in addition to or instead of `semantic`. NOT in the
+# template's requirements and not in the final image: queries are encoded by the shared encoder,
+# so the serving container never imports model2vec (it is imported lazily, inside
+# `Model2VecEmbedder`, and a test pins that).
+#
+# Exactly the version TESTED, per the rule at the top of this table: 0.8.2, the one the
+# static model's index was built and served with (potion-retrieval-32M, Python 3.12). model2vec
+# decides how text is tokenized and pooled into a vector, so a different release can move every
+# vector while the model id and revision stay the same, and nothing downstream would say so. Raise
+# it only after an index built with the new one has been compared with one from this.
+semantic-build = ["numpy", "model2vec==0.8.2"]
 # THE EXCEL READER'S ONLY DEPENDENCY (`corpus_toolkit.xlsx_to_text`, corpus-toolkit#239).
 #
 # Exactly the version TESTED, per the rule above: 3.1.5, the one the reader was written against
@@ -94,6 +106,9 @@ corpus-mcp-serve = "corpus_toolkit.mcp.server:main"
 # console script resolves, so ~730 LOC across two releases had no import check at all
 # (corpus-toolkit#41).
 corpus-build-semantic-index = "corpus_toolkit.semantic.build:main"
+# Fetches a model2vec model at a pinned revision and verifies it against a checksum manifest
+# kept in the corpus repo, so an image build needs no unpinned download (corpus-toolkit#256).
+corpus-fetch-semantic-model = "corpus_toolkit.semantic.fetch_model:main"
 # The corpora manifest (ADR-0008) and the matrices the release gate and propagate-pin
 # generate from it (ADR-0014).
 corpus-manifest = "corpus_toolkit.corpora:main"

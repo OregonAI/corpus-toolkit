@@ -36,7 +36,7 @@ Three files in `_meta/embeddings/`, written together or not at all:
 |---|---|
 | `vectors.i8.npy` | int8 `[n_chunks, dim]`, each row L2-normalized × 127 |
 | `chunks.jsonl` | one object per **row**, in row order: `{doc_id, heading, ordinal, preview}` |
-| `meta.json` | `{backend, model, model_revision, dim, granularity, n_chunks, fingerprint, chunk_chars, chunk_overlap, …}` |
+| `meta.json` | `{backend, model, model_revision, dim, granularity, n_chunks, fingerprint, content_state?, content_listing?, chunk_chars, chunk_overlap, …}` |
 
 **Row → doc_id is positional**: row *i* is line *i* of `chunks.jsonl`. The only integrity
 check is a length comparison at load, so a partially-written pair is not detectable.
@@ -57,6 +57,8 @@ on every start.
 |---|---|
 | reader (`semantic.search`) | `CORPUS_EMBEDDINGS_DIR`, `CORPUS_SEMANTIC_DIR` (older), `<root>/_meta/embeddings` |
 | builder (`corpus-build-semantic-index`, `--check`) | `--out`, `<root>/_meta/embeddings` (reads neither variable) |
+| model weights, serve side | `CORPUS_SEMANTIC_MODEL_PATH` (a directory) for the `model2vec` and `sentence-transformers` backends, else the hub cache |
+| model weights, build side | `--model-path` (a directory; reads no variable), else the hub cache |
 
 Use absolute paths. A relative `CORPUS_EMBEDDINGS_DIR` resolves against the corpus root
 (against the cwd from the module-level shims, which have no config); a relative
@@ -75,14 +77,16 @@ A corpus can name its backend and model, so the build is not a matter of remembe
 plugins:
   semantic_backend: "model2vec"                     # hashing | model2vec | sentence-transformers (not auto)
   semantic_model: "minishlab/potion-retrieval-32M"
+  semantic_model_revision: "6fc8051fab2a1e0ee76689cf08c853792ac285e7"   # optional: the model's commit
 ```
 
 Precedence is `--backend` / `--model`, then these keys, then the defaults (`auto`, each backend's own model). A model named
-in `corpus.yml` is not handed to a different backend named by `--backend`.
+in `corpus.yml` is not handed to a different backend named by `--backend`, and the revision belongs to the model it was named with (a
+build that replaces the model by flag prints a note and does not apply it).
 
 `corpus-build-semantic-index --check` exits 1 and says which when the content differs, or, for a corpus that names a
-backend or a model, when the artifact's backend or model differs from it, or its chunking from this toolkit's. A corpus that
-names neither is checked on content alone.
+backend or a model, when the artifact's backend or model differs from it, or its chunking from this toolkit's, and, for a corpus that names `semantic_model_revision`, when the artifact does not record
+that revision (an index that records none cannot be shown to be built from it). A corpus that names neither is checked on content alone.
 
 **At start the server asks the same question of the content it serves.** `make(config)` starts a one-off check on a
 background thread: it recomputes the content fingerprint and compares it with `meta.json`. The result is
@@ -91,18 +95,119 @@ background thread: it recomputes the content fingerprint and compares it with `m
 | `index.state` | meaning |
 |---|---|
 | `checking` | the check has not finished; nothing waits for it |
-| `current` | the index was built from the content being served |
-| `stale` | it was not; `content_fingerprint` and `index_fingerprint` (12 characters each) say how it differs. One WARNING is logged |
+| `current` | the index was built from the content being served; `determined` says `recorded` or `computed` (below) |
+| `stale` | it was not; `content_fingerprint` and `index_fingerprint` (12 characters each) say how it differs, and `determined` is `computed`. One WARNING is logged |
 | `unknown` | it could not be determined; `reason` says why (no `meta.json`, no fingerprint recorded, the content could not be read) |
 
 A stale index is still served, and `/healthz` still passes (warn, not fail: the owner's decision is pending in #256). An
 index from before #257 carries the same fingerprint and is judged on it.
 
-**What it costs.** The check hashes every document's embeddable text, once per process start. Measured on the largest corpus
-(executive-regulatory-frameworks, 83,975 documents, a warm desktop, two runs): listing the files 0.5 s, `corpus_fingerprint` 88.0 s and 87.6 s, single-threaded. It runs on a thread
-that shares the interpreter with request handling, so it takes a share of one core for that long after every start, and
-`index` reads `checking` for that long. If that is too much to run at every start, record the content fingerprint when the image
-is built and compare that instead (a constant-time read at start); that is not built here.
+**What it costs, and how an image avoids it.** Hashing every document's embeddable text takes, on the largest corpus
+(executive-regulatory-frameworks, 83,975 documents, a warm desktop), about 88 s of one thread after every start, during which `index` reads
+`checking`. A build therefore records, in `meta.json`, which content it hashed: `content_state` (`repo_state`, the git HEAD plus a digest
+of `git status`, the same key the full-text cache `ensure_index` uses to decide its cache is valid) and `content_listing` (a digest of every
+content file's path and size). The server trusts the recorded `fingerprint` instead of hashing **only when both equal what it sees now**, and says
+so (`determined: "recorded"`). The record is written only from a **clean** git checkout (`git status --porcelain` empty, because it names a modified path
+and not its bytes: a file edited again would look the same), from a whole-corpus build (not `--limit`), when the content did not move during the build. Anything
+else (no git, a dirty tree, an index from before this field, a changed commit, a content file added that git ignores) gives `determined: "computed"` and the
+hash, so a dev checkout whose files changed recomputes and an image, whose served tree is the checkout it was built from, never does. The record never
+changes `fingerprint` and `--check` does not use it: it always hashes.
+The listing is path and size, not mtime (an mtime would not survive the copy between image stages), so a git-ignored content file edited to the same size goes unseen by the record; keep such files out of the tree or rebuild.
+Measured on that corpus (a host checkout, not a container start; index built to a scratch `--out` with the hashing backend, one thread, start to `current`): 89.7 s and 91.4 s without the record, 2.3 s and 2.5 s with it (what remains is `git status` over 84k files, the file listing and loading the config).
+
+## Building the index in the image build (corpus-toolkit#256)
+
+The index is built where the corpus image is built, from the content that image holds, so it cannot
+drift from it and nothing is built by hand, uploaded or mounted. The pieces, each public surface:
+
+| piece | what it is |
+|---|---|
+| `plugins.semantic_model_revision` | the commit of `semantic_model` an index must be built with (40 lowercase hex characters; a branch or tag is refused at load because it moves; needs `semantic_model`). A build whose loaded model is at another revision, or at one it cannot name, **writes nothing**; `--check` fails an index that does not record it |
+| `_meta/semantic-model.manifest.json` | every file of the model, with its sha256 and size, kept in the corpus repo and reviewed like any pin |
+| `corpus-fetch-semantic-model` | fetches the model at the pinned commit into a directory and verifies every file against the manifest |
+| `corpus-build-semantic-index --model-path DIR` | loads the model from that directory; the index still records the model's real id and the revision the fetch verified |
+| `corpus-toolkit[semantic-build]` | numpy plus `model2vec==0.8.2`, for the build stage only |
+| `content_state`, `content_listing` in `meta.json` | what the build hashed, so the server need not (below) |
+
+**Once, by a person**, to create the manifest (an explicit flag, never the default; it refuses to overwrite one):
+
+```bash
+pip install "corpus-toolkit[semantic-build]"
+corpus-fetch-semantic-model --dest /tmp/model --model minishlab/potion-retrieval-32M --revision main \
+  --write-manifest --include config.json --include model.safetensors --include modules.json \
+  --include tokenizer.json --include tokenizer_config.json
+```
+
+It resolves `main` to its commit, downloads, checks each large file against the sha256 the hub itself
+states for it, writes `_meta/semantic-model.manifest.json` and prints the commit. Put that commit in
+`corpus.yml` as `semantic_model_revision` (with `semantic_backend: "model2vec"` and `semantic_model`) and commit the manifest.
+`--include` keeps the manifest to what the loader reads: the repository also holds a second copy of the weights as
+ONNX (129 MB) that nothing here uses.
+
+**Every image build** then runs, from a depth-1 clone as the template says (git is a runtime dependency; the
+content record below needs it):
+
+```dockerfile
+# Stage 1: the index. Only /embeddings leaves this stage.
+FROM python:3.12-slim AS embeddings
+RUN apt-get update && apt-get install -y --no-install-recommends git && \
+    rm -rf /var/lib/apt/lists/*
+WORKDIR /repo
+RUN pip install --no-cache-dir "corpus-toolkit[semantic-build] @ git+https://github.com/OregonAI/corpus-toolkit@vX.Y.Z"
+# The fetch needs only corpus.yml and the manifest, so it is cached until one of them changes
+# (about 131 MB from huggingface.co otherwise on every content change).
+COPY _meta/corpus.yml _meta/semantic-model.manifest.json _meta/
+RUN corpus-fetch-semantic-model --dest /model
+COPY . .
+RUN corpus-build-semantic-index --config _meta/corpus.yml --model-path /model --out /embeddings
+
+# Stage 2: the corpus image, as the template builds it, plus the index.
+FROM python:3.12-slim
+RUN apt-get update && apt-get install -y --no-install-recommends git && \
+    rm -rf /var/lib/apt/lists/*
+WORKDIR /repo
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
+COPY --from=embeddings /embeddings /embeddings
+ENV CORPUS_EMBEDDINGS_DIR=/embeddings CORPUS_SEMANTIC_DIR=/embeddings
+RUN python3 -c "from corpus_toolkit import config as config_mod; from corpus_toolkit.mcp.framework import CorpusFramework; CorpusFramework(config_mod.load('_meta/corpus.yml')).ensure_index()"
+```
+
+The `vX.Y.Z` is the same tag as `requirements.txt`'s, and it is a second place to move it (propagate-pin does not know
+this line). A corpus can instead keep a `requirements-embeddings.txt` holding the one `corpus-toolkit[semantic-build] @ git+…` line
+and `pip install -r` it; either way the stage-1 install must name the tag the corpus runs.
+
+**What must not reach the final image.** Take exactly one thing from stage 1, `/embeddings`:
+
+* `/model`, the fetched weights (about 131 MB): never `COPY --from=embeddings /model` and never `COPY --from=embeddings /repo`. Queries are encoded by
+  the shared encoder (`CORPUS_SEMANTIC_ENCODER_URL`, below), not in the corpus process.
+* `model2vec` and its dependencies, which stage 1's `pip install` brought: the final image installs `requirements.txt`
+  (`[mcp,semantic]`, numpy only) and never `semantic-build`. A test pins that serving imports no `model2vec`.
+* Any `*.part` file or the manifest's download cache: `corpus-fetch-semantic-model` writes only into `--dest`.
+
+**The index goes outside the repo tree** (`--out /embeddings`), for the reason the mount section above gives: an index inside
+the tree that `.gitignore` does not list makes `git status` dirty, which both rebuilds the baked `fts.db` on every start and
+voids the content record. The template's `.gitignore` does not list `_meta/embeddings/`.
+
+**Queries.** A static-model index is served through the shared encoder when `CORPUS_SEMANTIC_ENCODER_URL` is set and that
+encoder serves exactly the model the index records (`RemoteEmbedder` checks `/info`); the serving container then needs neither the weights nor
+`model2vec`. An encoder serving another model leaves the model to load in-process, as before this release; an unreachable one does the same where `model2vec` is installed, and is an
+outage the server retries (above) only in an image without it. Without the URL a `model2vec` index loads the model in the serving process, from the hub cache or, with
+`CORPUS_SEMANTIC_MODEL_PATH` set to a directory, from that directory (`model2vec` and `sentence-transformers`; the id the server
+reports is still the model's).
+
+**A large index as its own image.** The same stage serves it: add `FROM scratch AS index` / `COPY --from=embeddings /embeddings /embeddings`
+and `docker build --target index`. The corpus image then carries no `/embeddings`; the cluster mounts the index image read-only and
+sets `CORPUS_EMBEDDINGS_DIR` (and `CORPUS_SEMANTIC_DIR`) to the mount point. The build is the same `--out`; the server judges it exactly as one in
+`_meta/embeddings` (a test builds with `--out` and serves through `CORPUS_EMBEDDINGS_DIR`, same freshness, same provenance).
+
+**How the fetch behaves** (the toolkit's fetching rules, AGENTS.md): the crawler identity, no credentials, requests paced like
+every other fetch here, `Retry-After` honoured on a 429, 5xx and dropped connections retried on the backoff schedule, a cut-short
+transfer resumed from a `.part` file, a corrupt file fetched again once from scratch, a 401/403 or bot challenge recorded as a
+refusal and never retried or worked around. A pinned run asks for each file by commit and takes the file list from the manifest, so the hub cannot add
+one; a file in `--dest` the manifest does not list is an error. robots.txt is not consulted (a named file of a model repository is
+not a crawl). The only way to get unpinned bytes is `--write-manifest`, which a person runs once.
 
 ## Three sharp edges
 

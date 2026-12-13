@@ -41,6 +41,15 @@ was built with another backend or model, or with other chunking than this toolki
 artifact from before these fields existed has no revision and is judged on what it does
 carry; one with no `fingerprint` at all is a failure, as before.
 
+PINNING THE MODEL AND SAVING THE START-UP HASH (corpus-toolkit#256). `plugins.semantic_model_
+revision` names the commit the model must be at: a build whose loaded model is at another one,
+or at one it cannot name, writes nothing, and `--check` fails an index that does not record it.
+`--model-path DIR` loads the weights from a directory (what `corpus-fetch-semantic-model` fills
+and verified against its manifest); the index still records the model's real id and revision.
+A clean whole-corpus build in a git checkout also records `content_state` and `content_listing`
+(`content_record`), so a server serving that same checkout trusts `fingerprint` instead of
+re-hashing 84,000 documents at every start. The fingerprint itself is unchanged.
+
 Row -> doc_id is POSITIONAL: row i is line i of chunks.jsonl. The only integrity check is a
 length comparison at load, so the two files must be written together or not at all.
 """
@@ -51,12 +60,13 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
 
 from .. import config as config_mod
-from ..repo import content_files, extract_fulltext, parse_frontmatter
+from ..repo import content_files, extract_fulltext, parse_frontmatter, repo_state
 from .embedders import make_embedder
 
 CHUNK_CHARS = 3200      # ~800 tokens
@@ -185,6 +195,55 @@ def content_fingerprint(cfg) -> str:
     return corpus_fingerprint(list(content_files(cfg)), _body_headings(cfg))
 
 
+_CLEAN_STATUS = hashlib.sha256(b"").hexdigest()[:16]     # repo_state's digest of an empty status
+
+
+def content_record(cfg) -> dict | None:
+    """What a build writes into `meta.json` so a server can skip re-hashing the content
+    (corpus-toolkit#256), or None when nothing can be vouched for.
+
+    The record is two strings and is tied to the same notion of "this content" that the
+    full-text cache uses (`ensure_index` keys on `repo_state`: HEAD plus the digest of `git
+    status`):
+
+      content_state    `repo_state(root)`, taken only when `git status --porcelain` listed
+                       nothing. A dirty tree is refused because the status names a modified
+                       path, not its bytes: a file edited again after the build would give
+                       the same state. Clean at build and equal at serve means the tracked
+                       tree is HEAD's, byte for byte.
+      content_listing  digest of every content file's path and size, for what git does not
+                       list: a file the corpus's .gitignore hides. Size, not mtime: an
+                       ignored file edited to the same size goes unseen (documented), and an
+                       mtime would not survive the copy between image stages.
+
+    The server trusts the recorded fingerprint only when BOTH equal what it sees now; any
+    difference, or a record that was never written, sends it back to hashing. An image never
+    differs (the build stage and the served tree are one checkout); a dev checkout whose files
+    changed does. Never raises: no git, no commit, a git that errors (it answers with the empty
+    HEAD), a dirty tree all give None, because a record that cannot be checked is a claim.
+    """
+    try:
+        state = repo_state(cfg.root, ttl_seconds=0)
+        head, _, status = state.partition(":")
+        if not head or status != _CLEAN_STATUS:
+            return None
+        # `repo_state` ignores git's exit codes: a `status` that failed (an unreadable index)
+        # prints nothing and so looks clean. Ask again and require success and silence.
+        st = subprocess.run(["git", "status", "--porcelain"], cwd=cfg.root,
+                            capture_output=True, text=True)
+        if st.returncode != 0 or st.stdout:
+            return None
+        h = hashlib.sha256()
+        for p in content_files(cfg):
+            h.update(p.relative_to(cfg.root).as_posix().encode())
+            h.update(b"\0")
+            h.update(str(p.stat().st_size).encode())
+            h.update(b"\n")
+        return {"content_state": state, "content_listing": h.hexdigest()}
+    except Exception:                                          # noqa: BLE001
+        return None
+
+
 def _paths_and_dir(config_path: str, out: str | None = None):
     """(config, content paths, artifact dir, body headings).
 
@@ -234,14 +293,48 @@ def resolve_backend_and_model(cfg, backend=None, model=None):
     return chosen, model
 
 
+def pinned_revision(cfg, backend, model) -> str | None:
+    """The revision this build must load, or None when it is not pinned (or the pin is not
+    this build's to apply).
+
+    `plugins.semantic_model_revision` is a revision OF the model corpus.yml names. When a flag
+    has replaced the model or the backend the pin is about something else, and applying it
+    would refuse every build; it is dropped with a note rather than silently."""
+    want = getattr(cfg, "semantic_model_revision", None)
+    if not want:
+        return None
+    if model == cfg.semantic_model and cfg.semantic_backend in (None, backend):
+        return want
+    print(f"note: corpus.yml pins the revision of {cfg.semantic_model!r}; this build uses "
+          f"{backend}/{model}, so the revision pin is not applied", file=sys.stderr)
+    return None
+
+
 def build(config_path: str, backend=None, limit=None, dim=384, model=None,
-          out=None) -> int:
+          out=None, model_path=None) -> int:
     import numpy as np
     cfg, paths, emb_dir, body_headings = _paths_and_dir(config_path, out)
     if limit:
         paths = paths[:limit]
     backend, model = resolve_backend_and_model(cfg, backend, model)
-    emb = make_embedder(backend, dim, model)
+    if model_path and not Path(model_path).is_dir():
+        print(f"--model-path {model_path} is not a directory; nothing was built (it would "
+              f"otherwise load the model from the hub, which is what the path is for "
+              f"avoiding).", file=sys.stderr)
+        return 1
+    emb = make_embedder(backend, dim, model, model_path)
+    pin = pinned_revision(cfg, backend, model)
+    if pin and getattr(emb, "revision", None) != pin:
+        got = getattr(emb, "revision", None)
+        print(f"refusing to write an index: corpus.yml pins {model or getattr(emb, 'model', None)!r} "
+              f"at revision {pin}, but the model this build loaded "
+              + (f"is at {got}" if got else "has a revision that cannot be determined")
+              + ". Nothing was written.", file=sys.stderr)
+        return 1
+    # What the server may later trust instead of re-hashing the content. Taken before and
+    # after the encoding: content that moved during the build is not vouched for. A --limit
+    # build hashes a subset, which the server's whole-content hash would not equal.
+    record_before = None if limit else content_record(cfg)
 
     ids, headings, ordinals, texts, previews = [], [], [], [], []
     for doc_id, heading, ordinal, title, chunk in iter_chunks(paths, body_headings):
@@ -271,6 +364,9 @@ def build(config_path: str, backend=None, limit=None, dim=384, model=None,
             print(f"  {done}/{n} ({done*100//n}%) · {rate:.1f} chunks/s · "
                   f"ETA {(n - done) / max(rate, 1e-6) / 60:.0f} min", flush=True)
 
+    # After the encoding and BEFORE anything is written: an artifact directory inside the
+    # tree that git does not ignore would make the tree dirty from here on.
+    record = record_before if record_before and content_record(cfg) == record_before else None
     emb_dir.mkdir(parents=True, exist_ok=True)
     np.save(emb_dir / "vectors.i8.npy", out)
     with (emb_dir / "chunks.jsonl").open("w", encoding="utf-8") as f:
@@ -281,13 +377,15 @@ def build(config_path: str, backend=None, limit=None, dim=384, model=None,
         "backend": emb.name,
         "model": getattr(emb, "model", None),
         # The hub commit the model was loaded at, when the backend can know it; null when it
-        # cannot (hashing, a local directory, a remote encoder). Never invented.
+        # cannot (hashing, a local directory without the fetch command's marker, a remote encoder).
+        # Never invented.
         "model_revision": getattr(emb, "revision", None),
         "dim": int(emb.dim),
         "granularity": "chunk",
         "n_chunks": n,
         "n_documents": len(set(ids)),
         "fingerprint": corpus_fingerprint(paths, body_headings),
+        **(record or {}),
         "chunk_chars": CHUNK_CHARS,
         "chunk_overlap": OVERLAP,
         "note": ("one int8 vector per CHUNK (title-prefixed, paragraph-chunked with "
@@ -344,13 +442,21 @@ def provenance_mismatches(cfg, meta: dict) -> list[str]:
         out.append(f"backend is {meta['backend']!r} but corpus.yml names {want_backend!r}")
     if want_model and meta.get("model") not in (None, want_model):
         out.append(f"model is {meta['model']!r} but corpus.yml names {want_model!r}")
+    want_rev = getattr(cfg, "semantic_model_revision", None)
+    if want_rev and meta.get("model_revision") != want_rev:
+        got = meta.get("model_revision")
+        out.append(f"model_revision is {got!r} but corpus.yml pins {want_rev!r}"
+                   + ("" if got else " (the index records no revision, so it cannot be shown "
+                                     "to be built from it)"))
     for key, now in (("chunk_chars", CHUNK_CHARS), ("chunk_overlap", OVERLAP)):
         if meta.get(key) not in (None, now):
             out.append(f"{key} (chunking) is {meta[key]!r} but this toolkit uses {now!r}")
     return out
 
 
-def main() -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
+    """The console script's parser, reachable without running a build (the recipe in
+    docs/semantic.md is tested against it)."""
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", default="_meta/corpus.yml")
@@ -358,16 +464,23 @@ def main() -> int:
                     help="default: plugins.semantic_backend in corpus.yml, else auto",
                     choices=["auto", "hashing", "model2vec", "sentence-transformers"])
     ap.add_argument("--model", help="default: plugins.semantic_model in corpus.yml")
+    ap.add_argument("--model-path", help="a directory holding the model's weights, such as one "
+                    "`corpus-fetch-semantic-model` filled: where to load them from, not which "
+                    "model (the id recorded in the index stays the model's)")
     ap.add_argument("--dim", type=int, default=384, help="hashing backend only")
     ap.add_argument("--limit", type=int)
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--out", help="artifact directory (default _meta/embeddings; the "
                                   "serve-time CORPUS_EMBEDDINGS_DIR is not read); use "
                                   "when that path already holds a different artifact")
-    a = ap.parse_args()
+    return ap
+
+
+def main() -> int:
+    a = build_arg_parser().parse_args()
     if a.check:
         return check(a.config, a.out)
-    return build(a.config, a.backend, a.limit, a.dim, a.model, a.out)
+    return build(a.config, a.backend, a.limit, a.dim, a.model, a.out, a.model_path)
 
 
 if __name__ == "__main__":

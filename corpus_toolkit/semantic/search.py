@@ -266,11 +266,15 @@ def _connect_embedder(meta: dict):
     # A SUBSTITUTION OF LOCATION ONLY, never of model: query vectors must come from the
     # same model as the artifact or the scores are meaningless rather than merely
     # worse. The dim probe below is the backstop.
-    model_ref = meta.get("model")
+    #
+    # The path is handed over beside the model id and never in its place, so the encoder
+    # still records and reports the model's real id (a remote encoder, which loads nothing,
+    # is still checked against the artifact's id, not against a directory name).
     local = os.environ.get("CORPUS_SEMANTIC_MODEL_PATH")
-    if local and meta["backend"] == "sentence-transformers" and Path(local).is_dir():
-        model_ref = local
-    embedder = make_embedder(meta["backend"], meta["dim"], model_ref)
+    path = local if (local and meta["backend"] in ("sentence-transformers", "model2vec")
+                     and Path(local).is_dir()) else None
+    embedder = make_embedder(meta["backend"], meta["dim"], meta.get("model"), path,
+                             serving=True)
 
     # A dim mismatch means the query encoder and the vectors disagree, which produces
     # confident nonsense rather than an error. Fail closed to keyword-only instead.
@@ -358,7 +362,7 @@ class SemanticIndex:
     # Consecutive failed searches before a loaded encoder is dropped and re-probed.
     ENCODER_FAILURES_TO_DROP = 3
 
-    def __init__(self, directory, content_fingerprint=None):
+    def __init__(self, directory, content_fingerprint=None, content_record=None):
         self._dir = Path(directory)
         self._index = "unset"        # "unset" -> not tried; None -> unavailable; tuple -> loaded
         self._artifact = None        # (np, vecs, doc_ids, meta, rows) once that half loads
@@ -373,7 +377,12 @@ class SemanticIndex:
         # asked when the caller supplies `content_fingerprint`, a callable returning the
         # content's fingerprint; `make(config)` does. Answered on a thread of its own so
         # that neither startup nor a request waits for it: `checking` until it finishes.
+        #
+        # `content_record`, when also supplied, is a callable returning what the builder
+        # recorded about the content it hashed (`build.content_record`) as the server sees
+        # it now, or None. Equal to the artifact's record, it stands in for the hash.
         self._content_fp = content_fingerprint
+        self._content_record = content_record
         self._fresh: dict | None = None
         self._fresh_done = threading.Event()
         if callable(content_fingerprint):
@@ -404,6 +413,9 @@ class SemanticIndex:
             if not isinstance(built, str) or not built:
                 self._set_fresh("unknown", reason="meta.json records no content fingerprint")
                 return
+            if self._recorded_content_matches(meta):
+                self._set_fresh("current", determined="recorded")
+                return
             try:
                 now = self._content_fp()
             except NoContentFiles:
@@ -416,15 +428,42 @@ class SemanticIndex:
                          self._dir, type(e).__name__, e)
                 return
             if now == built:
-                self._set_fresh("current")
+                self._set_fresh("current", determined="computed")
                 return
-            self._set_fresh("stale", content_fingerprint=now[:12], index_fingerprint=built[:12])
+            self._set_fresh("stale", determined="computed", content_fingerprint=now[:12],
+                            index_fingerprint=built[:12])
             log.warning("semantic index is STALE (%s): it was built from content %s but this "
                         "server serves content %s -- still serving it; documents added or "
                         "changed since are found by keyword search only until it is rebuilt",
                         self._dir, built[:12], now[:12])
         finally:
             self._fresh_done.set()
+
+    def _recorded_content_matches(self, meta: dict) -> bool:
+        """Is the fingerprint `meta.json` recorded provably the fingerprint of the content
+        served now? True only when the builder recorded which content it hashed and the
+        server sees exactly that (`build.content_record`: a clean checkout at the same
+        commit, the same content files). Any doubt is False, which means hashing: this
+        never raises and never turns a missing or different record into an answer."""
+        if not callable(self._content_record):
+            return False
+        try:
+            rec = self._content_record()
+        except Exception as e:                                   # noqa: BLE001
+            log.info("semantic freshness: the content record could not be read (%s: %s); "
+                     "hashing the content", type(e).__name__, e)
+            return False
+        want = {k: meta.get(k) for k in ("content_state", "content_listing")}
+        if not rec or not all(isinstance(v, str) and v for v in want.values()):
+            log.info("semantic freshness: no usable content record (%s); hashing the content",
+                     "the index records none" if not all(want.values()) else
+                     "this is not a clean git checkout")
+            return False
+        if any(rec.get(k) != v for k, v in want.items()):
+            log.info("semantic freshness: the content differs from the one the index "
+                     "recorded; hashing the content")
+            return False
+        return True
 
     def _set_fresh(self, state: str, **detail) -> None:
         self._fresh = {"state": state, **detail}
@@ -558,8 +597,10 @@ class SemanticIndex:
         `index` (only when a content probe was supplied, as `make(config)` does) says whether
         the index matches the content served: `{"state": "checking"}` while the one-off check
         runs, then `current`, `stale` (with `content_fingerprint` and `index_fingerprint`, 12
-        characters each) or `unknown` (with a `reason`). It changes once, when the check
-        finishes. It is independent of `available`: a stale index is still served."""
+        characters each) or `unknown` (with a `reason`); `current` and `stale` also say how it was
+        determined: `determined` is `recorded` (the builder recorded which content it hashed and
+        this server serves exactly that, so nothing was hashed) or `computed`. It changes once,
+        when the check finishes. It is independent of `available`: a stale index is still served."""
         out = self._load_status()
         if self._fresh is not None:
             out["index"] = dict(self._fresh)
@@ -669,7 +710,9 @@ def make(config) -> SemanticIndex:
             raise NoContentFiles()
         return content_fingerprint(config)
 
-    return SemanticIndex(artifact_dir(config), content_fingerprint=fingerprint)
+    from .build import content_record
+    return SemanticIndex(artifact_dir(config), content_fingerprint=fingerprint,
+                         content_record=lambda: content_record(config))
 
 
 # --------------------------------------------------------- module-level compatibility

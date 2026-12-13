@@ -12,11 +12,13 @@ and was reachable by exactly one corpus.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import re
 import sys
 import urllib.request
+from pathlib import Path
 
 DEFAULT_M2V = "minishlab/potion-retrieval-32M"     # static, CPU-fast
 DEFAULT_MODEL = "BAAI/bge-m3"                       # transformer, 1024-dim
@@ -39,6 +41,27 @@ def revision_from_path(path) -> str | None:
     parts = str(path).replace("\\", "/").rstrip("/").split("/")
     if len(parts) >= 2 and parts[-2] == "snapshots" and parts[-1]:
         return parts[-1]
+    return None
+
+
+# Written by `corpus-fetch-semantic-model` into a directory it has verified against its checksum
+# manifest: which model, at which commit, the directory holds. Read back by the embedders so a
+# model loaded from that directory still reports its real id and revision (a path is a
+# location, never an identity).
+MODEL_MARKER = "corpus-model.json"
+
+
+def revision_from_dir(path, model: str | None) -> str | None:
+    """The revision a fetched model directory was verified at, or None. Only when the marker
+    says the directory holds `model`; a directory fetched for another model, a missing or
+    unreadable marker, a value that is not a full commit hash are all None, never a guess."""
+    try:
+        got = json.loads((Path(path) / MODEL_MARKER).read_text(encoding="utf-8"))
+        rev = got.get("revision")
+        if got.get("model") == model and isinstance(rev, str) and re.fullmatch(r"[0-9a-f]{40}", rev):
+            return rev
+    except (OSError, ValueError, AttributeError):
+        pass
     return None
 
 
@@ -89,12 +112,15 @@ class Model2VecEmbedder:
     transformer, but it needs no GPU to build and little RAM to serve."""
     name = "model2vec"
 
-    def __init__(self, model=DEFAULT_M2V):
+    def __init__(self, model=DEFAULT_M2V, path=None):
         import numpy as np
         from model2vec import StaticModel
         self.model = model or DEFAULT_M2V
-        self._m = StaticModel.from_pretrained(self.model)
-        self.revision = hub_revision(self.model)
+        # `path` is where the weights are, `model` is what they are: a directory the weights
+        # were fetched into is a location only, and the id and revision stay the model's.
+        self._m = StaticModel.from_pretrained(str(path) if path else self.model)
+        self.revision = (revision_from_dir(path, self.model) if path
+                         else hub_revision(self.model))
         self.dim = int(self._m.encode(["probe"]).shape[1])
         self._np = np
 
@@ -121,15 +147,16 @@ class SentenceTransformerEmbedder:
     """
     name = "sentence-transformers"
 
-    def __init__(self, model=DEFAULT_MODEL):
+    def __init__(self, model=DEFAULT_MODEL, path=None):
         import torch
         from sentence_transformers import SentenceTransformer
         self.model = model or DEFAULT_MODEL
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        self._m = SentenceTransformer(self.model, device=self.device)
+        self._m = SentenceTransformer(str(path) if path else self.model, device=self.device)
         # After the load, not before: the lookup reads the local cache, which on a cold
         # host (a fresh image or CI build) only holds the model once it has been fetched.
-        self.revision = hub_revision(self.model)
+        self.revision = (revision_from_dir(path, self.model) if path
+                         else hub_revision(self.model))
         if self.device == "cuda":
             self._m.half()
         get_dim = getattr(self._m, "get_embedding_dimension", None) or \
@@ -178,10 +205,14 @@ class RemoteEmbedder:
         self.model = info.get("model")
         self.dim = int(info["dim"])
         if model and self.model and model != self.model:
-            raise ValueError(
+            # A plain ValueError, because its type name is what status() reports; the flag
+            # tells make_embedder this one means "another model", not "unreadable answer".
+            err = ValueError(
                 f"encoder at {self.url} serves {self.model!r} but this artifact was "
                 f"built with {model!r} -- refusing to encode queries with a different "
                 "model than the vectors")
+            err.model_mismatch = True
+            raise err
 
     def _call(self, path: str, payload, timeout: float | None = None):
         data = json.dumps(payload).encode() if payload is not None else None
@@ -210,13 +241,50 @@ def _probe_timeout() -> float:
     return v if v > 0 else 5.0
 
 
-def make_embedder(backend, dim, model=None):
+def _importable(name: str) -> bool:
+    if name in sys.modules:
+        return sys.modules[name] is not None
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def make_embedder(backend, dim, model=None, path=None, serving=False):
     """Build the embedder for a backend. `model` is honoured so the serve side
-    reconstructs the SAME model the artifact was built with."""
+    reconstructs the SAME model the artifact was built with. `path` is a directory holding
+    that model's weights (a location only, never a different model); the hashing backend and
+    a remote encoder have no weights to load and ignore it.
+
+    `serving` is the query side asking. For the static backend it means: when
+    CORPUS_SEMANTIC_ENCODER_URL is set and that encoder serves exactly this model, encode
+    queries there, so the serving container needs neither the model nor the model2vec package
+    (corpus-toolkit#256). An encoder serving another model leaves the static model to load
+    in-process, as it always did; an encoder that cannot be reached does the same (a corpus that
+    changes nothing behaves as before; an image without the package fails the load and the serve
+    side retries it). A BUILD never encodes
+    through the encoder for this backend: the URL is a serve-time setting."""
     if backend == "hashing":
         return HashingEmbedder(dim=dim, model=model or "hashing-ngram-v1")
     if backend == "model2vec":
-        return Model2VecEmbedder(model)
+        url = os.environ.get("CORPUS_SEMANTIC_ENCODER_URL") if serving else None
+        if url:
+            try:
+                remote = RemoteEmbedder(url, model or DEFAULT_M2V, probe_timeout=_probe_timeout())
+                if remote.model:
+                    return remote
+                # "Serves exactly this model" needs the encoder to say which one it serves.
+                err = ValueError(f"encoder at {remote.url} does not name its model")
+                err.model_mismatch = True
+                raise err
+            except Exception as e:                             # noqa: BLE001
+                # Another model, or an encoder that cannot be reached or understood: where the
+                # package is installed the static model loads in-process, as it did before the
+                # encoder could serve it. A lean image has no package to fall back to, so the
+                # encoder's failure stands and the serve side retries it as an outage.
+                if not getattr(e, "model_mismatch", False) and not _importable("model2vec"):
+                    raise
+        return Model2VecEmbedder(model, path)
     if backend == "sentence-transformers":
         # A shared encoder replaces the in-process model when one is configured. The
         # artifact still says `sentence-transformers`, because the BACKEND is unchanged --
@@ -224,7 +292,7 @@ def make_embedder(backend, dim, model=None):
         url = os.environ.get("CORPUS_SEMANTIC_ENCODER_URL")
         if url:
             return RemoteEmbedder(url, model, probe_timeout=_probe_timeout())
-        return SentenceTransformerEmbedder(model)
+        return SentenceTransformerEmbedder(model, path)
     # auto: prefer the transformer when a GPU is available, else the static model.
     #
     # PIN THE BACKEND FOR PRODUCTION BUILDS. This auto-selection reads the BUILD host's
@@ -236,7 +304,8 @@ def make_embedder(backend, dim, model=None):
         gpu = torch.cuda.is_available()
     except ImportError:
         gpu = False
-    ctors = [lambda: SentenceTransformerEmbedder(model), lambda: Model2VecEmbedder(model)]
+    ctors = [lambda: SentenceTransformerEmbedder(model, path),
+             lambda: Model2VecEmbedder(model, path)]
     if not gpu:
         ctors.reverse()
     for ctor in ctors:
