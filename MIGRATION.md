@@ -1702,7 +1702,7 @@ To adopt it (the exact lines are in `docs/semantic.md`, "Building the index in t
 ### Unreleased — `coverage` reports a corpus's seed-list stubs in separate `seed` fields (corpus-toolkit#252)
 
 Nothing is required of a corpus, and nothing existing changes: `stubs`, `stub_share` and `totals` keep their meaning
-(stub document files) and their values. The response gains `seed_list`, a per-jurisdiction `seed`, `seed_only` and
+(stub document files) and their values. The response gains `seed_list`, a per-jurisdiction `seed`, `seed_only`, `seed_unspecified` and
 `totals.seed_entries` / `totals.seed_stubs`. A reader that ignores unknown keys is unaffected; one that
 sums `stubs` to get "everything stubbed" should read `seed.stubs` for a corpus that keeps stubs only in its seed list, and
 must not add the two for a corpus that keeps both. A corpus that declares no seed manifest, or whose manifest the toolkit

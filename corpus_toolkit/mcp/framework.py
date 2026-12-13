@@ -992,11 +992,14 @@ class CorpusFramework:
                 # to the document-file counts above: a stub kept in both places is two
                 # records of one instrument, and nothing here can match them.
                 sp = [p["seed"] for p in parts if isinstance(p.get("seed"), dict)] + \
-                     list((raw.get("seed_only") or {}).values())
+                     list((raw.get("seed_only") or {}).values()) + \
+                     ([raw["seed_unspecified"]] if raw.get("seed_unspecified") else [])
                 out["totals"]["seed_entries"] = sum(r["entries"] for r in sp)
                 out["totals"]["seed_stubs"] = sum(r["stubs"] for r in sp)
         if raw.get("seed_only"):
             out["seed_only"] = raw["seed_only"]
+        if raw.get("seed_unspecified"):
+            out["seed_unspecified"] = raw["seed_unspecified"]
         return {**out, **env}
 
     def _no_filtered_hits(self, query: str, doc_type: str | None, filters: dict) -> dict:

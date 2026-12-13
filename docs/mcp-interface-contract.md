@@ -661,6 +661,7 @@ versus "not in the corpus". A stub is an instrument known to exist whose text is
      unspecified?: {documents, stubs, total, stub_share, tags, seed?},
      seed_list: {measured, source?, reason?},
      seed_only?: {<jurisdiction>: {entries, stubs, stub_share}},
+     seed_unspecified?: {entries, stubs, stub_share},
      totals: {documents, stubs, total, seed_entries?, seed_stubs?},
      corpus, archetype, authoritative_source, disclaimer, contract_version}
 
@@ -682,8 +683,8 @@ count (corpus-toolkit#252, additive):
 - `seed_list.measured` is `true` when the corpus's seed manifest (`source_manifest_path`, a
   file or a directory of `*.yml` group files, each with a `sources:` list) was read, with
   `source` its path relative to the corpus root. It is `false`, with a `reason`, when there is
-  no manifest on disk, a file does not parse, a group file has no `sources` list or an entry is
-  not a mapping. Then every `seed` field is **absent**, never `0`: a seed count of zero means
+  no manifest on disk (or a directory with no `*.yml` file), a file does not parse, a group file
+  is not a mapping with a `sources` list or an entry is not a mapping. Then every `seed` field is **absent**, never `0`: a seed count of zero means
   the seed list was read and holds none. One unreadable file makes the whole seed list
   unmeasured rather than counting the files that happened to parse.
 - `seed.entries` is the seed entries for the jurisdiction that are **not** `watch_only`;
@@ -696,6 +697,9 @@ count (corpus-toolkit#252, additive):
 - `seed_only` (all-jurisdictions call only) holds jurisdictions that have seed entries and
   **no document at all**, which `jurisdictions` (built from documents) cannot carry. Often
   the case that most needs reporting.
+- `seed_unspecified` (all-jurisdictions call only) holds seed entries that name no jurisdiction,
+  with none from their group file or the corpus, as `unspecified` does for documents; they are
+  never filed under a blank key. When some document is also `unspecified`, they ride on its `seed`.
 - `totals.seed_entries` and `totals.seed_stubs` sum over what the call reports, present only
   when the seed list was measured.
 - **Nothing adds the two measures.** `stubs` and `seed.stubs` are not summed in any field, because
@@ -706,7 +710,9 @@ count (corpus-toolkit#252, additive):
   inferred from prose would be a measurement nobody took.
 
 The seed files are parsed once and cached per server process; a file added, removed or edited
-on disk is seen on the next call (the cache is keyed on each file's size and mtime). The first
+on disk is seen on the next call (the cache is keyed on each file's size and mtime, i.e. on the
+working tree, whereas the search index is keyed on the git commit: with uncommitted seed edits
+`seed` shows the files as they are now and `documents` the indexed commit). The first
 `coverage` call on a 51-file seed list takes about 2 s; later calls under 0.1 s.
 
 **Optional, not core**, registered when the retrieval backend implements `coverage()` (the

@@ -899,7 +899,13 @@ class FileBackend:
         content_mode: stub. A document with no jurisdiction anywhere is reported under
         `unspecified` rather than filed under "" or an invented name, as `overview` does.
         With `jurisdiction`, only that one is reported, and one the corpus does not carry
-        is a zero entry with `in_corpus: false` -- the answer coverage exists to give."""
+        is a zero entry with `in_corpus: false` -- the answer coverage exists to give.
+
+        When the corpus declares a seed manifest, each jurisdiction also carries `seed`:
+        `entries` (seed entries that are not watch-only), `stubs` (those marked `stub: true`)
+        and `stub_share`, a separate measure from `documents`/`stubs`, never added to them
+        (corpus-toolkit#252). `seed_list` says whether the seed list could be measured, and why
+        not if it could not."""
         con = self.ensure_index()
 
         def tally(where: str, args: tuple) -> dict:
@@ -952,9 +958,14 @@ class FileBackend:
             # Seed entries for a jurisdiction that has no document at all: the case that most
             # needs reporting (all stubs), and which `jurisdictions` (built from documents)
             # cannot carry without inventing in_corpus entries.
-            only = {j: seed_block(j) for j in sorted(by_seed) if j not in held}
+            only = {j: seed_block(j) for j in sorted(by_seed) if j not in held and j}
             if only:
                 out["seed_only"] = only
+            # Entries that name no jurisdiction, with none from their group or the corpus,
+            # are reported as `unspecified` is: never filed under a blank name. (When some
+            # document is also unspecified, they ride on that entry's `seed`.)
+            if "" in by_seed and "" not in held:
+                out["seed_unspecified"] = seed_block("")
         return out
 
     def exists(self, doc_id: str) -> dict | None:

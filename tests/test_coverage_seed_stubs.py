@@ -171,3 +171,42 @@ def test_a_new_seed_file_is_seen_without_a_restart(corpus):
     assert f.coverage()["seed_list"]["measured"] is True
     _seed(corpus, "y", [_entry("y1", "y", stub=True)])
     assert "y" in f.coverage()["seed_only"]
+
+
+def test_a_group_file_that_is_a_list_is_not_measured_and_names_the_file(corpus):
+    _declare(corpus)
+    _seed(corpus, "x", [_entry("a")])
+    (corpus / "_meta" / "sources" / "listy.yml").write_text("- id: a\n  stub: true\n")
+    _commit(corpus)
+    out = fw(corpus).coverage("x")                     # must not raise
+    assert out["seed_list"]["measured"] is False and "listy.yml" in out["seed_list"]["reason"]
+    assert "seed" not in out["jurisdictions"]["x"]
+    assert out["jurisdictions"]["x"]["documents"] == 2
+
+
+def test_a_seed_directory_with_no_yml_file_is_not_said_to_be_missing(corpus):
+    _declare(corpus)
+    d = corpus / "_meta" / "sources"
+    d.mkdir()
+    (d / "README.md").write_text("notes\n")
+    _commit(corpus)
+    reason = fw(corpus).coverage("x")["seed_list"]["reason"]
+    assert "does not exist" not in reason and "no *.yml" in reason
+
+
+def test_an_entry_with_no_jurisdiction_anywhere_is_unspecified_not_a_blank_key(corpus):
+    _declare(corpus)
+    _seed(corpus, "x", [_entry("a", "x"), _entry("n", "x", stub=True)])
+    (corpus / "_meta" / "sources" / "none.yml").write_text(
+        "sources:\n- id: n1\n  url: https://example.invalid/n1\n  stub: true\n"
+        "  stub_reason: 'Blank form.'\n")
+    _commit(corpus)
+    # no corpus-level jurisdiction for this reader: the entry names none and neither does its group
+    f = fw(corpus)
+    f.coverage()                                       # index the documents under jurisdiction x
+    f.backend.config.jurisdiction = ""
+    f.backend._seed._result = None                     # re-read the seed list under the new config
+    out = f.coverage()
+    assert "" not in out.get("seed_only", {})
+    assert out["seed_unspecified"] == {"entries": 1, "stubs": 1, "stub_share": 1.0}
+    assert out["totals"]["seed_entries"] == 3 and out["totals"]["seed_stubs"] == 2

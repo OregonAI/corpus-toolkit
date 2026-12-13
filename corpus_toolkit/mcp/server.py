@@ -273,7 +273,11 @@ def build_server(config):
             """What the corpus holds per jurisdiction and tag, with stubs (instruments known
             to exist whose text is not held) counted apart from documents, so "no provision
             found" can be told from "not in the corpus". Pass a jurisdiction to ask about
-            one; one the corpus does not carry comes back as an explicit zero entry."""
+            one; one the corpus does not carry comes back as an explicit zero entry. `stubs` counts
+            stub DOCUMENT FILES only: when the corpus has a seed manifest, `seed` per
+            jurisdiction counts its seed-list entries and the `stub: true` ones among them,
+            and `seed_list` says whether that was measured. A corpus that keeps stubs only
+            in its seed list shows `stubs: 0` and a non-zero `seed.stubs`."""
             return fw.coverage(jurisdiction or None)
 
     # NOT gated on a registry, unlike `issuing_body_profile` directly above.

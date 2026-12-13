@@ -59,8 +59,20 @@ def _measure(config) -> dict:
     try:
         groups = config_mod.load_source_manifest_group_files(config)
     except config_mod.MissingSourceManifest:
+        if path.is_dir():
+            return {"measured": False,
+                    "reason": f"no seed manifest: {shown} holds no *.yml group file, so its "
+                              f"stubs were not counted"}
         return {"measured": False,
                 "reason": f"no seed manifest: {shown} does not exist, so its stubs were not counted"}
+    except (AttributeError, TypeError):
+        # The shared loader assumes every group file is a mapping; one that is a list or a
+        # scalar makes it raise. That is an unrecognised layout, not a crash of `coverage`.
+        bad = _first_not_a_mapping(path)
+        return {"measured": False,
+                "reason": f"{_rel(config, bad) if bad else shown} is not a mapping with a "
+                          f"`sources` list, the only seed layout this toolkit reads, so the "
+                          f"seed list's stubs were not counted"}
     except (yaml.YAMLError, OSError, UnicodeDecodeError) as e:
         bad = _first_unreadable(path)
         return {"measured": False,
@@ -100,6 +112,16 @@ def _first_unreadable(path: Path):
     return None
 
 
+def _first_not_a_mapping(path: Path):
+    for f in ([path] if path.is_file() else sorted(path.glob("*.yml"))):
+        try:
+            if not isinstance(yaml.safe_load(f.read_text()) or {}, dict):
+                return f
+        except (yaml.YAMLError, OSError, UnicodeDecodeError):
+            return f
+    return None
+
+
 def _first_line(e: Exception) -> str:
     return (str(e).strip().splitlines() or [type(e).__name__])[0][:120]
 
@@ -107,7 +129,9 @@ def _first_line(e: Exception) -> str:
 class SeedStubs:
     """Per-backend reader with a cache keyed on the seed files' own stat, so a file edited
     on disk is seen on the next call and nothing is re-parsed otherwise (51 CTE seed files
-    take about 1.7 s to parse)."""
+    take about 1.7 s to parse). This follows the working tree, not the git commit the search
+    index is keyed on: with uncommitted seed edits `seed` describes the files as they are now
+    while `documents` describes the indexed commit. A deployed image has no such difference."""
 
     def __init__(self, config):
         self.config = config
