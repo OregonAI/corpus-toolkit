@@ -392,6 +392,23 @@ def test_no_extra_named_checks_nothing_and_says_so(tmp_path):
     assert gate.check_build_stage_extras([], pp) == []
 
 
+def test_the_extras_check_works_on_a_python_without_tomllib(tmp_path, monkeypatch):
+    """3.10 is in the test matrix and has no `tomllib`; the gate carries `tomli` for it. The
+    first version of this check imported `tomllib` directly and failed every 3.10 leg."""
+    try:
+        import tomllib as real          # 3.11+: borrow the parser, then hide the module
+    except ModuleNotFoundError:         # 3.10: the situation itself; tomli is in the test extra
+        import tomli as real
+    fake = type(sys)("tomli")
+    fake.loads = real.loads
+    monkeypatch.setitem(sys.modules, "tomllib", None)      # `import tomllib` now raises ImportError
+    monkeypatch.setitem(sys.modules, "tomli", fake)
+    pp = _pyproject(tmp_path, {"semantic": ["numpy"]})
+    assert gate.check_build_stage_extras([], pp) == []
+    with pytest.raises(gate.GateFailure, match="semantic-build"):
+        gate.check_build_stage_extras(["semantic-build"], pp)
+
+
 def test_the_release_gate_installs_the_extra_the_build_stage_uses():
     import yaml
     wf = yaml.safe_load((_GATE.parent.parent / "workflows" / "release-gate.yml").read_text())
