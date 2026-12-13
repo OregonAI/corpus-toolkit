@@ -4,6 +4,8 @@ Release notes for `corpus-toolkit`, the shared platform every OregonAI corpus pi
 
 ## Unreleased
 
+## v1.41.0 — 2026-12-13
+
 ### Added — `coverage` also reports the stubs a corpus keeps only in its seed list (corpus-toolkit#252)
 
 A corpus whose rule is "a stub has no document file" keeps its stubs as `stub: true` entries in its seed list, and
