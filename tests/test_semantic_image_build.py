@@ -822,3 +822,31 @@ def test_a_limited_build_in_a_dirty_tree_records_nothing(corpus):
     image_like(corpus)
     built(corpus, limit=1)
     assert "content_state" not in meta_of(corpus)
+
+
+def _corpus_in_subdirectory(tmp_path):
+    """A corpus whose root is a subdirectory of its git repository: porcelain paths are
+    relative to the repository root, not to the corpus root."""
+    repo = tmp_path / "repo"
+    cfg = make_corpus(repo / "corpus", repo=False)
+    (repo / "corpus" / "_meta" / "snapshots").mkdir()
+    (repo / "corpus" / "_meta" / "snapshots" / "s1.html").write_text("tracked\n")
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "content")
+    return repo, cfg
+
+
+def test_a_corpus_in_a_repository_subdirectory_is_recorded_when_only_non_content_is_missing(
+        tmp_path):
+    repo, cfg = _corpus_in_subdirectory(tmp_path)
+    (repo / "corpus" / "_meta" / "snapshots" / "s1.html").unlink()
+    assert build_mod.content_record(config_mod.load(cfg)) is not None
+
+
+def test_a_deleted_content_file_is_refused_when_the_corpus_is_in_a_repository_subdirectory(
+        tmp_path):
+    repo, cfg = _corpus_in_subdirectory(tmp_path)
+    (repo / "corpus" / "_meta" / "snapshots" / "s1.html").unlink()
+    (repo / "corpus" / "docs" / "b.md").unlink()
+    assert build_mod.content_record(config_mod.load(cfg)) is None

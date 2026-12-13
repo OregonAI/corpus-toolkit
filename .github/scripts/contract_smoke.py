@@ -1014,7 +1014,7 @@ def move_absolute_paths_under(steps: list[str], root: Path) -> tuple[list[str], 
 def step_timeout(step: str) -> int:
     """Seconds a build step may run: the model download gets the time 129 MB needs on a slow
     runner; the rest stay at 300, which still bounds a step that blocks."""
-    return _FETCH_STEP_TIMEOUT if step.startswith("corpus-fetch-semantic-model") else _DEFAULT_STEP_TIMEOUT
+    return _FETCH_STEP_TIMEOUT if "corpus-fetch-semantic-model" in step else _DEFAULT_STEP_TIMEOUT
 
 
 def extras_named_by_pip_steps(skipped: list[str]) -> list[str]:

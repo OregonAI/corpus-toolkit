@@ -443,7 +443,8 @@ class SemanticIndex:
         """Is the fingerprint `meta.json` recorded provably the fingerprint of the content
         served now? True only when the builder recorded which content it hashed and the
         server sees exactly that (`build.content_record`: a checkout at the same commit that is
-        clean or missing the same tracked non-content files, the same content files). Any doubt is False, which means hashing: this
+        clean or missing the same tracked non-content files, the same content files). Any
+        doubt is False, which means hashing: this
         never raises and never turns a missing or different record into an answer."""
         if not callable(self._content_record):
             return False

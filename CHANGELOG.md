@@ -27,6 +27,10 @@ request or startup waits for it. `GET <path>/healthz` reports the same under `se
 (warn or fail is an owner decision pending in #256). Unless the build recorded the content it hashed (below), the check recomputes `corpus_fingerprint` over the whole corpus: see
 `docs/semantic.md` for what that costs on the largest one.
 
+### Fixed — the recorded content state is judged against the corpus root when the corpus is in a repository subdirectory (corpus-toolkit#256)
+
+`git status` paths are relative to the repository root; `build.content_record` read them as corpus-root paths, so in a corpus kept in a subdirectory a deleted content file was not recognised as content. It is now (the record was never trusted wrongly, because the status digest is inside `content_state`).
+
 ### Changed — the release gate runs the template's model fetch and index build (corpus-toolkit#256, third piece)
 
 `contract_smoke.py`'s step "the template's own Dockerfile build commands" now runs the template's `corpus-fetch-semantic-model` and

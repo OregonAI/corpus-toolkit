@@ -400,3 +400,64 @@ def test_the_release_gate_installs_the_extra_the_build_stage_uses():
     assert "semantic-build" in install["run"]
     assert wf["jobs"]["corpus-end-to-end"]["timeout-minutes"] >= 25, \
         "a 900 s download must fit inside the job"
+
+
+def test_a_wrapped_fetch_step_still_gets_the_download_timeout():
+    assert gate.step_timeout("cd x && corpus-fetch-semantic-model --dest /m") >= 900
+
+
+def _run_template_build_commands(tmp_path, monkeypatch, dockerfile):
+    """Drive `check_template_build_commands` on a scratch Dockerfile with every subprocess
+    mocked; returns (commands run with their timeouts, extras checked, messages printed)."""
+    import types
+    dest = tmp_path / "corpus"
+    dest.mkdir()
+    (dest / "Dockerfile").write_text(dockerfile)
+    calls, said, checked = [], [], []
+
+    def fake_run(cmd, **kw):
+        if "import corpus_toolkit,sys" in cmd:
+            return types.SimpleNamespace(returncode=0, stdout=__import__(
+                "corpus_toolkit").__file__ + "\n", stderr="")
+        calls.append((cmd, kw.get("timeout")))
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(gate.subprocess, "run", fake_run)
+    monkeypatch.setattr(gate, "say", said.append)
+    monkeypatch.setattr(gate, "check_build_stage_extras",
+                        lambda extras, pp: checked.append(list(extras)) or ["pkg==1"])
+    gate.check_template_build_commands(dest, tmp_path / "template")
+    return calls, checked, said
+
+
+def test_the_gate_moves_paths_extends_the_fetch_timeout_and_checks_the_extras(
+        tmp_path, monkeypatch):
+    calls, checked, said = _run_template_build_commands(
+        tmp_path, monkeypatch, EMBEDDINGS_DOCKERFILE)
+    root = str(tmp_path / "image-root")
+    assert checked == [["semantic-build"]], "the extras the pip step names are verified"
+    fetch = next(c for c in calls if "corpus-fetch-semantic-model" in c[0])
+    assert fetch[1] == 900 and f"--dest {root}/model" in fetch[0]
+    build = next(c for c in calls if "corpus-build-semantic-index" in c[0])
+    assert build[1] == 300 and f"--out {root}/embeddings" in build[0]
+    assert not any(" /model" in c[0] or " /embeddings" in c[0] for c in calls)
+    assert any("skipped" in m for m in said), "skipped steps are named with a reason"
+
+
+def test_an_undeclared_extra_in_the_templates_pip_step_fails_the_gate(tmp_path, monkeypatch):
+    import types
+    dest = tmp_path / "corpus"
+    dest.mkdir()
+    (dest / "Dockerfile").write_text(
+        EMBEDDINGS_DOCKERFILE.replace("semantic-build", "no-such-extra"))
+
+    def fake_run(cmd, **kw):
+        if "import corpus_toolkit,sys" in cmd:
+            return types.SimpleNamespace(returncode=0, stdout=__import__(
+                "corpus_toolkit").__file__ + "\n", stderr="")
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(gate.subprocess, "run", fake_run)
+    monkeypatch.setattr(gate, "say", lambda m: None)
+    with pytest.raises(gate.GateFailure, match="no-such-extra"):
+        gate.check_template_build_commands(dest, tmp_path / "template")

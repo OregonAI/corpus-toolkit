@@ -198,8 +198,9 @@ def content_fingerprint(cfg) -> str:
     return corpus_fingerprint(list(content_files(cfg)), _body_headings(cfg))
 
 
-def _is_content_path(cfg, rel: str) -> bool:
-    """Would `content_files` yield (or have yielded) this root-relative path? The same
+def _would_be_content(cfg, rel: str) -> bool:
+    """(Not `repo._is_content_path`, which asks the same of an existing Path under another
+    rule: this one must answer for a file that is gone.) Would `content_files` yield (or have yielded) this root-relative path? The same
     rule, applied to a path that may no longer exist, and conservative: the corpus's own
     config counts too, because its headings decide what gets hashed."""
     pure = PurePosixPath(rel)
@@ -217,14 +218,26 @@ def _is_content_path(cfg, rel: str) -> bool:
     return False
 
 
-def _dirty_only_by_missing_non_content(cfg, status_z: str) -> bool:
+def _dirty_only_by_missing_non_content(cfg, status_z: str, toplevel: Path | None = None) -> bool:
     """True when every entry of `git status --porcelain -z` is an unstaged deletion of a
     tracked file that is not content. That is the whole shape of a docker build context whose
     .dockerignore drops tracked snapshots and CI files; anything else (a modification, an
     untracked or staged path, a rename, a deleted content file) is a difference in content or
-    in how the tree got here, and is not vouched for."""
+    in how the tree got here, and is not vouched for.
+
+    Porcelain paths are relative to the repository root, which is above the corpus root when
+    the corpus lives in a subdirectory; `toplevel` (the repository root) lets them be read
+    against the corpus root. A path outside the corpus root is not content of this corpus."""
+    base = (toplevel or cfg.root).resolve()
+    root = cfg.root.resolve()
     for entry in (e for e in status_z.split("\0") if e):
-        if not entry.startswith(" D ") or _is_content_path(cfg, entry[3:]):
+        if not entry.startswith(" D "):
+            return False
+        try:
+            rel = (base / entry[3:]).relative_to(root).as_posix()
+        except ValueError:
+            continue
+        if _would_be_content(cfg, rel):
             return False
     return True
 
@@ -271,7 +284,10 @@ def content_record(cfg) -> dict | None:
         # prints nothing and so looks clean. Ask again, parseably, and require success.
         st = subprocess.run(["git", "status", "--porcelain", "-z"], cwd=cfg.root,
                             capture_output=True, text=True)
-        if st.returncode != 0 or not _dirty_only_by_missing_non_content(cfg, st.stdout):
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=cfg.root,
+                             capture_output=True, text=True)
+        if st.returncode != 0 or top.returncode != 0 or not _dirty_only_by_missing_non_content(
+                cfg, st.stdout, Path(top.stdout.strip())):
             return None
         h = hashlib.sha256()
         for p in content_files(cfg):

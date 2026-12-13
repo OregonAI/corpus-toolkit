@@ -133,6 +133,8 @@ the same digest, so the record applies; anything else is a different state and t
 | `git` missing, not a checkout, or `git status` failing | any | nothing recorded or nothing trusted, `computed` |
 | a `--limit` build | any | nothing recorded, `computed` |
 
+A corpus whose root is a subdirectory of its repository is read the same way: `git status` paths are relative to the repository root, so they are resolved against it before being compared with the corpus's content roots.
+
 The documented limit stays: `content_listing` is a digest of every content file's path and size, not its bytes or mtime (an mtime would not survive the
 copy between image stages), so a **git-ignored** content file edited to the same size goes unseen by the record. Keep such files out of the tree or rebuild. A tracked file cannot do this: its edit is a ` M`
 entry and changes the state.
