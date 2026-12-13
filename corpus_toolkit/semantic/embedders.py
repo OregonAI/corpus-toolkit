@@ -204,10 +204,14 @@ class RemoteEmbedder:
         self.model = info.get("model")
         self.dim = int(info["dim"])
         if model and self.model and model != self.model:
-            raise ValueError(
+            # A plain ValueError, because its type name is what status() reports; the flag
+            # tells make_embedder this one means "another model", not "unreadable answer".
+            err = ValueError(
                 f"encoder at {self.url} serves {self.model!r} but this artifact was "
                 f"built with {model!r} -- refusing to encode queries with a different "
                 "model than the vectors")
+            err.model_mismatch = True
+            raise err
 
     def _call(self, path: str, payload, timeout: float | None = None):
         data = json.dumps(payload).encode() if payload is not None else None
@@ -236,14 +240,29 @@ def _probe_timeout() -> float:
     return v if v > 0 else 5.0
 
 
-def make_embedder(backend, dim, model=None, path=None):
+def make_embedder(backend, dim, model=None, path=None, serving=False):
     """Build the embedder for a backend. `model` is honoured so the serve side
     reconstructs the SAME model the artifact was built with. `path` is a directory holding
     that model's weights (a location only, never a different model); the hashing backend and
-    a remote encoder have no weights to load and ignore it."""
+    a remote encoder have no weights to load and ignore it.
+
+    `serving` is the query side asking. For the static backend it means: when
+    CORPUS_SEMANTIC_ENCODER_URL is set and that encoder serves exactly this model, encode
+    queries there, so the serving container needs neither the model nor the model2vec package
+    (corpus-toolkit#256). An encoder serving another model leaves the static model to load
+    in-process, as it always did; an encoder that cannot be reached is an outage the serve
+    side retries, not a reason to load a model the image may not carry. A BUILD never encodes
+    through the encoder for this backend: the URL is a serve-time setting."""
     if backend == "hashing":
         return HashingEmbedder(dim=dim, model=model or "hashing-ngram-v1")
     if backend == "model2vec":
+        url = os.environ.get("CORPUS_SEMANTIC_ENCODER_URL") if serving else None
+        if url:
+            try:
+                return RemoteEmbedder(url, model or DEFAULT_M2V, probe_timeout=_probe_timeout())
+            except ValueError as e:
+                if not getattr(e, "model_mismatch", False):
+                    raise
         return Model2VecEmbedder(model, path)
     if backend == "sentence-transformers":
         # A shared encoder replaces the in-process model when one is configured. The

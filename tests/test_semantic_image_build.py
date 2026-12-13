@@ -552,3 +552,96 @@ def test_serving_never_imports_model2vec_when_the_encoder_is_remote():
             "corpus_toolkit.semantic.build, corpus_toolkit.semantic.fetch_model; "
             "assert 'model2vec' not in sys.modules")
     sp.run([_sys.executable, "-c", code], check=True)
+
+
+# ------------------------- a static-model index served through the shared encoder (no model2vec)
+
+def _encoder(model, dim=8):
+    """A shared encoder service: GET /info, POST /encode."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class H(BaseHTTPRequestHandler):
+        def _send(self, obj):
+            body = json.dumps(obj).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):  # noqa: N802
+            self._send({"model": model, "dim": dim})
+
+        def do_POST(self):  # noqa: N802
+            n = int(self.headers.get("Content-Length") or 0)
+            texts = json.loads(self.rfile.read(n))["texts"]
+            self._send({"vectors": [[1.0] * dim for _ in texts]})
+
+        def log_message(self, *a):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01},
+                     daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_port}"
+
+
+def model2vec_artifact(corpus, monkeypatch):
+    """An index built with the (faked) static backend, then the fake removed: serving must
+    not need the package."""
+    name_pin(corpus)
+    loads(monkeypatch)
+    built(corpus, backend=None)
+    monkeypatch.delitem(sys.modules, "model2vec", raising=False)
+    monkeypatch.setitem(sys.modules, "model2vec", None)        # `import model2vec` fails
+
+
+def test_a_static_model_index_is_served_through_the_shared_encoder_without_model2vec(
+        corpus, monkeypatch):
+    model2vec_artifact(corpus, monkeypatch)
+    srv, url = _encoder(MODEL_ID)
+    try:
+        monkeypatch.setenv("CORPUS_SEMANTIC_ENCODER_URL", url)
+        ix = search_mod.SemanticIndex(corpus.parent / "embeddings")
+        assert ix.available(), ix.status()
+        assert ix.status()["encoder_model"] == MODEL_ID
+        assert ix.rank("statute", 5)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_an_encoder_serving_another_model_leaves_a_static_index_to_load_in_process_as_before(
+        corpus, monkeypatch):
+    model2vec_artifact(corpus, monkeypatch)
+    fake_model2vec(monkeypatch, loaded := [])                  # the package is installed here
+    srv, url = _encoder("org/bge-something-else")
+    try:
+        monkeypatch.setenv("CORPUS_SEMANTIC_ENCODER_URL", url)
+        ix = search_mod.SemanticIndex(corpus.parent / "embeddings")
+        assert ix.available(), ix.status()
+        assert loaded == [MODEL_ID], "a corpus that sets the URL for another model is unchanged"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_an_unreachable_encoder_is_a_retried_outage_not_a_silent_in_process_load(
+        corpus, monkeypatch):
+    model2vec_artifact(corpus, monkeypatch)
+    fake_model2vec(monkeypatch, loaded := [])
+    monkeypatch.setenv("CORPUS_SEMANTIC_ENCODER_URL", "http://127.0.0.1:9")
+    ix = search_mod.SemanticIndex(corpus.parent / "embeddings")
+    assert not ix.available()
+    assert ix.status()["retrying"] is True and loaded == []
+
+
+def test_the_build_never_encodes_through_a_remote_encoder_for_the_static_backend(
+        corpus, monkeypatch):
+    """The URL is a serve-time setting; a build that inherited it must still load the model
+    it was told to (and could not then pin a revision)."""
+    fake_model2vec(monkeypatch, loaded := [])
+    name_pin(corpus, revision=None)
+    monkeypatch.setenv("CORPUS_SEMANTIC_ENCODER_URL", "http://127.0.0.1:9")
+    built(corpus, backend=None)
+    assert loaded == [MODEL_ID]

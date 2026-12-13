@@ -273,7 +273,8 @@ def _connect_embedder(meta: dict):
     local = os.environ.get("CORPUS_SEMANTIC_MODEL_PATH")
     path = local if (local and meta["backend"] in ("sentence-transformers", "model2vec")
                      and Path(local).is_dir()) else None
-    embedder = make_embedder(meta["backend"], meta["dim"], meta.get("model"), path)
+    embedder = make_embedder(meta["backend"], meta["dim"], meta.get("model"), path,
+                             serving=True)
 
     # A dim mismatch means the query encoder and the vectors disagree, which produces
     # confident nonsense rather than an error. Fail closed to keyword-only instead.
