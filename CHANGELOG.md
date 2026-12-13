@@ -4,6 +4,29 @@ Release notes for `corpus-toolkit`, the shared platform every OregonAI corpus pi
 
 ## Unreleased
 
+### Added — an embeddings index records what it was built from, the server says whether it matches the content, and corpus.yml names the model (corpus-toolkit#257, step 1 of #256)
+
+`meta.json` gains `model_revision`: the Hugging Face commit the model was loaded at, when the backend can know it (the
+`model2vec` and `sentence-transformers` backends read it from the local hub cache), and `null` when it cannot (the
+`hashing` backend, a model loaded from a local directory), never a guess. `backend`, `model`, `chunk_chars` and
+`chunk_overlap` were already recorded. `fingerprint` is unchanged and still covers content only: its value for unchanged
+content is frozen (a test pins it to the v1.40.2 value), because every index in service carries it.
+
+`plugins.semantic_backend` (`hashing`, `model2vec` or `sentence-transformers`; not `auto`) and `plugins.semantic_model`
+in `_meta/corpus.yml` name the backend and model for the corpus. `corpus-build-semantic-index` reads them, `--backend` /
+`--model` override them, and a corpus that names neither builds exactly as before (the flag's default is now "from
+corpus.yml, else `auto`", which is the old behaviour when nothing is named). A bad value fails at `config.load`.
+`--check` exits 1, saying which, when the content fingerprint differs, **or**, for a corpus that names a backend or a model,
+when the artifact was built with another backend or model or with other chunking than this toolkit uses. A corpus that names
+nothing is checked on content alone, as before; an artifact without `model_revision` is judged on what it does carry.
+
+At start the server checks, on a background thread, whether the index matches the content it serves: `corpus_overview().
+semantic.index` is `{"state": "checking"}`, then `current`, `stale` (with `content_fingerprint` and `index_fingerprint`, 12
+characters each) or `unknown` (with a `reason`). `stale` is logged once as a WARNING. It never stops the index serving and no
+request or startup waits for it. `GET <path>/healthz` reports the same under `semantic_index` and does not fail on `stale`
+(warn or fail is an owner decision pending in #256). The check recomputes `corpus_fingerprint` over the whole corpus: see
+`docs/semantic.md` for what that costs on the largest one.
+
 ## v1.40.2 — 2026-12-11
 
 ### Changed — the corpora manifest lists `states-career-technical-education` as public and on the CI track

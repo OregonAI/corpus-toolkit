@@ -36,7 +36,7 @@ Three files in `_meta/embeddings/`, written together or not at all:
 |---|---|
 | `vectors.i8.npy` | int8 `[n_chunks, dim]`, each row L2-normalized × 127 |
 | `chunks.jsonl` | one object per **row**, in row order: `{doc_id, heading, ordinal, preview}` |
-| `meta.json` | `{backend, model, dim, granularity, n_chunks, fingerprint, …}` |
+| `meta.json` | `{backend, model, model_revision, dim, granularity, n_chunks, fingerprint, chunk_chars, chunk_overlap, …}` |
 
 **Row → doc_id is positional**: row *i* is line *i* of `chunks.jsonl`. The only integrity
 check is a length comparison at load, so a partially-written pair is not detectable.
@@ -62,6 +62,47 @@ Use absolute paths. A relative `CORPUS_EMBEDDINGS_DIR` resolves against the corp
 (against the cwd from the module-level shims, which have no config); a relative
 `CORPUS_SEMANTIC_DIR` resolves against the cwd. Both variables are serve-time settings: a
 build job that inherits them still writes to `--out` or `_meta/embeddings`.
+
+## What an index was built from, and whether it still matches (corpus-toolkit#257)
+
+`meta.json` says how the index was made: `backend`, `model`, `model_revision` (the hub commit when the backend can know
+it, `null` otherwise, never guessed) and the chunking (`chunk_chars`, `chunk_overlap`). `fingerprint` is the hash of the
+content only, and its value for unchanged content is frozen; the other fields are compared one by one.
+
+A corpus can name its backend and model, so the build is not a matter of remembering flags:
+
+```yaml
+plugins:
+  semantic_backend: "model2vec"                     # hashing | model2vec | sentence-transformers (not auto)
+  semantic_model: "minishlab/potion-retrieval-32M"
+```
+
+Precedence is `--backend` / `--model`, then these keys, then the defaults (`auto`, each backend's own model). A model named
+in `corpus.yml` is not handed to a different backend named by `--backend`.
+
+`corpus-build-semantic-index --check` exits 1 and says which when the content differs, or, for a corpus that names a
+backend or a model, when the artifact's backend or model differs from it, or its chunking from this toolkit's. A corpus that
+names neither is checked on content alone.
+
+**At start the server asks the same question of the content it serves.** `make(config)` starts a one-off check on a
+background thread: it recomputes the content fingerprint and compares it with `meta.json`. The result is
+`corpus_overview().semantic.index`, and `semantic_index` in `/healthz`:
+
+| `index.state` | meaning |
+|---|---|
+| `checking` | the check has not finished; nothing waits for it |
+| `current` | the index was built from the content being served |
+| `stale` | it was not; `content_fingerprint` and `index_fingerprint` (12 characters each) say how it differs. One WARNING is logged |
+| `unknown` | it could not be determined; `reason` says why (no `meta.json`, no fingerprint recorded, the content could not be read) |
+
+A stale index is still served, and `/healthz` still passes (warn, not fail: the owner's decision is pending in #256). An
+index from before #257 carries the same fingerprint and is judged on it.
+
+**What it costs.** The check hashes every document's embeddable text, once per process start. Measured on the largest corpus
+(executive-regulatory-frameworks, 83,975 documents, a warm desktop, two runs): listing the files 0.5 s, `corpus_fingerprint` 88.0 s and 87.6 s, single-threaded. It runs on a thread
+that shares the interpreter with request handling, so it takes a share of one core for that long after every start, and
+`index` reads `checking` for that long. If that is too much to run at every start, record the content fingerprint when the image
+is built and compare that instead (a constant-time read at start); that is not built here.
 
 ## Three sharp edges
 

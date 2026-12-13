@@ -1647,3 +1647,31 @@ document body must regenerate that body too, since only the leading space differ
 
 No signature, import path or other output changes. A corpus that copied a reader instead of importing it (the
 sibling reader in `tests/docx_sibling_reference.py` is such a copy) keeps the old form until it takes the new one.
+
+### Unreleased — an index records its provenance; `corpus_overview().semantic` gains `index`; corpus.yml can name the model (corpus-toolkit#257)
+
+**Nothing is required.** An index built before this release still loads, is served, and is judged on its content
+fingerprint, which is unchanged. A corpus that names nothing in `corpus.yml` builds, checks and serves as before.
+
+What a corpus sees on taking the release:
+
+* `corpus_overview().semantic` has a new `index` block: `checking` for the first seconds (about 90 s on the 84,000-document corpus),
+  then `current`, `stale` or `unknown`. **A corpus whose hand-built index is older than its content will now report `stale` and log one
+  WARNING.** That is the point; it serves the same results as before. Parity tooling that diffs the `semantic` block should
+  expect it to change once after start.
+* `GET <path>/healthz` has a `semantic_index` field. It never changes the status code.
+
+To opt into the new `--check`, add to `_meta/corpus.yml` the backend and model the index was built with, and rebuild once so the
+artifact records them:
+
+```yaml
+plugins:
+  semantic_search_module: "corpus_toolkit.semantic.search"
+  semantic_backend: "model2vec"                     # hashing | model2vec | sentence-transformers
+  semantic_model: "minishlab/potion-retrieval-32M"
+```
+
+`corpus-build-semantic-index --config _meta/corpus.yml` then needs no `--backend` / `--model`, and `--check` fails (exit 1, naming
+the field) when the artifact says otherwise. An index built before this release has `backend`, `model` and the chunking, so it
+passes the check when they match what you name; it has no `model_revision`, which is only informational. A corpus that serves a
+custom `semantic_search_module` of its own is unaffected.
