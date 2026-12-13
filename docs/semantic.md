@@ -313,6 +313,9 @@ What the backend does with them, which constrains what `rank` may do:
 
 - it is called with a **pool** size, `max(limit * 4, 40)` — not the caller's limit;
 - it must **not** apply `doc_type`/`issuing_body` filters, which the backend applies after;
+- the BM25 list it is fused with is no longer empty for a question: the keyword leg lists documents holding all
+  the query's words first, then documents holding some of them (`terms_matched` / `terms_total` on the hit), so
+  both lists are populated for most questions;
 - results are fused with BM25 by **reciprocal rank**, so only the ORDER matters — scores are
   never compared across the two retrievers, because BM25 and cosine are not on one scale.
 
