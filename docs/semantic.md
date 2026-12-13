@@ -112,7 +112,8 @@ and not its bytes: a file edited again would look the same), from a whole-corpus
 else (no git, a dirty tree, an index from before this field, a changed commit, a content file added that git ignores) gives `determined: "computed"` and the
 hash, so a dev checkout whose files changed recomputes and an image, whose served tree is the checkout it was built from, never does. The record never
 changes `fingerprint` and `--check` does not use it: it always hashes.
-Measured on that corpus (index built to a scratch `--out` with the hashing backend, one thread, start to `current`): 89.7 s and 91.4 s without the record, 2.3 s and 2.5 s with it (what remains is `git status` over 84k files, the file listing and loading the config).
+The listing is path and size, not mtime (an mtime would not survive the copy between image stages), so a git-ignored content file edited to the same size goes unseen by the record; keep such files out of the tree or rebuild.
+Measured on that corpus (a host checkout, not a container start; index built to a scratch `--out` with the hashing backend, one thread, start to `current`): 89.7 s and 91.4 s without the record, 2.3 s and 2.5 s with it (what remains is `git status` over 84k files, the file listing and loading the config).
 
 ## Building the index in the image build (corpus-toolkit#256)
 
@@ -153,8 +154,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends git && \
     rm -rf /var/lib/apt/lists/*
 WORKDIR /repo
 RUN pip install --no-cache-dir "corpus-toolkit[semantic-build] @ git+https://github.com/OregonAI/corpus-toolkit@vX.Y.Z"
-COPY . .
+# The fetch needs only corpus.yml and the manifest, so it is cached until one of them changes
+# (about 131 MB from huggingface.co otherwise on every content change).
+COPY _meta/corpus.yml _meta/semantic-model.manifest.json _meta/
 RUN corpus-fetch-semantic-model --dest /model
+COPY . .
 RUN corpus-build-semantic-index --config _meta/corpus.yml --model-path /model --out /embeddings
 
 # Stage 2: the corpus image, as the template builds it, plus the index.
@@ -188,8 +192,8 @@ voids the content record. The template's `.gitignore` does not list `_meta/embed
 
 **Queries.** A static-model index is served through the shared encoder when `CORPUS_SEMANTIC_ENCODER_URL` is set and that
 encoder serves exactly the model the index records (`RemoteEmbedder` checks `/info`); the serving container then needs neither the weights nor
-`model2vec`. An encoder serving another model leaves the model to load in-process, as before this release; an unreachable one is an outage the
-server retries (above). Without the URL a `model2vec` index loads the model in the serving process, from the hub cache or, with
+`model2vec`. An encoder serving another model leaves the model to load in-process, as before this release; an unreachable one does the same where `model2vec` is installed, and is an
+outage the server retries (above) only in an image without it. Without the URL a `model2vec` index loads the model in the serving process, from the hub cache or, with
 `CORPUS_SEMANTIC_MODEL_PATH` set to a directory, from that directory (`model2vec` and `sentence-transformers`; the id the server
 reports is still the model's).
 

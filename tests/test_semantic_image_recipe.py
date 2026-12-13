@@ -104,6 +104,18 @@ def test_the_build_loads_the_model_from_where_the_fetch_put_it_and_writes_where_
                for line in st[1]["lines"])
 
 
+def test_the_model_is_fetched_before_the_whole_tree_is_copied():
+    """A layer that follows `COPY . .` re-runs on every content change: the ~131 MB fetch must
+    sit before it, fed only the two files it reads."""
+    lines = stages(recipe_text())[0]["lines"]
+    fetch_at = next(i for i, l in enumerate(lines)
+                    if l.startswith("RUN ") and "corpus-fetch-semantic-model" in l)
+    all_at = next(i for i, l in enumerate(lines) if l.split()[:3] == ["COPY", ".", "."])
+    assert fetch_at < all_at
+    before = "\n".join(l for l in lines[:fetch_at] if l.startswith("COPY "))
+    assert "corpus.yml" in before and "semantic-model.manifest.json" in before
+
+
 def test_the_build_stage_installs_the_extra_the_toolkit_declares():
     build_stage = stages(recipe_text())[0]
     extras = set()
