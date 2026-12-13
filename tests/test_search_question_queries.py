@@ -79,7 +79,7 @@ def test_a_query_of_only_stop_words_still_searches(corpus):
     hits = fw(corpus).search_corpus("a person may not", mode="keyword", limit=5)
     assert "ors-1.010" in _ids(hits)
     only = fw(corpus).search_corpus("the of and", mode="keyword", limit=5)
-    assert only == [] or all(isinstance(h["id"], str) for h in only)
+    assert only and all(isinstance(h["id"], str) for h in only)
 
 
 def test_stop_words_do_not_make_a_document_match(corpus):
@@ -99,7 +99,59 @@ def test_stubs_and_filters_apply_to_the_extended_list_too(corpus):
 
 
 def test_query_text_cannot_inject_fts_operators(corpus):
+    # Operators are inert text: "OR"/"NOT"/"NEAR" are just words, so with no stop-word
+    # help a document must hold some of the real words to appear, and nothing raises.
     hits = fw(corpus).search_corpus('water OR permit NOT fee NEAR(a b) "x', mode="keyword")
-    assert isinstance(hits, list)
+    assert hits and all("id" in h for h in hits)
+    assert "ors-2.020" in _ids(hits)
     hits = fw(corpus).search_corpus("permit* fee:", mode="keyword")
-    assert isinstance(hits, list)
+    assert _ids(hits)[0] == "ors-2.020"
+    assert fw(corpus).search_corpus("zebra* NEAR", mode="keyword") == []
+
+
+class _FakeSemantic:
+    """A semantic leg that ranks fixed ids, best first."""
+    def __init__(self, ids):
+        self.ids = ids
+
+    def available(self):
+        return True
+
+    def rank(self, query, want):
+        return list(self.ids)[:want]
+
+
+def _hybrid(root, ids):
+    from corpus_toolkit.mcp.backends import FileBackend
+    from tests.test_backends import load_config
+    return FileBackend(load_config(str(root / "_meta" / "corpus.yml")), _FakeSemantic(ids))
+
+
+def test_hybrid_all_word_hits_that_fill_the_limit_stay_first(corpus):
+    be = _hybrid(corpus, ["ors-1.010"])
+    for q in ("ORS 2.020", "permit fee"):
+        assert [h["id"] for h in be.search(q, limit=1)] == ["ors-2.020"], q
+
+
+def test_hybrid_partial_hits_appear_only_when_all_word_hits_fall_short(corpus):
+    be = _hybrid(corpus, ["ors-1.010", "ors-2.020"])
+    ids = [h["id"] for h in be.search("permit fee", limit=2)]
+    assert ids[0] == "ors-2.020" and set(ids) == {"ors-1.010", "ors-2.020"}
+
+
+def test_a_hit_holding_all_non_stop_words_but_not_the_stop_words_carries_no_keys(corpus):
+    # "what" is in no document: tier 1 finds nothing, tier 2 (non-stop words) finds it.
+    hits = fw(corpus).search_corpus("what permit fee", mode="keyword", limit=5)
+    assert _ids(hits)[0] == "ors-2.020"
+    assert "terms_matched" not in hits[0]
+    assert all(h["terms_matched"] < h["terms_total"] for h in hits[1:])
+
+
+def test_a_partial_hit_reports_how_many_of_the_words_it_holds(corpus):
+    _add(corpus, id="ors-5.050", title="Two", body="permit fee water")
+    hits = fw(corpus).search_corpus("permit fee water zebra", mode="keyword", limit=10)
+    got = {h["id"]: h.get("terms_matched") for h in hits}
+    assert got["ors-5.050"] == 3
+    assert hits[_ids(hits).index("ors-5.050")]["terms_total"] == 4
+    assert got["ors-2.020"] == 2 or got["ors-2.020"] == 1
+    assert _ids(hits).index("ors-5.050") < _ids(hits).index("ors-1.010")

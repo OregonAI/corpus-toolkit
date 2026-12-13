@@ -703,10 +703,15 @@ class FileBackend:
         return " ".join(f'"{t}"' for t in terms)
 
     def _fts_rows(self, con, query, doc_type, issuing_body, limit, issuing_body_slug=None,
-                  jurisdiction=None, tags=None):
+                  jurisdiction=None, tags=None, want=None):
         """Keyword candidates, best first, at most `limit` (capped at 40).
 
-        THREE TIERS, each run only if the one before left room under the limit:
+        `want` is how many hits the CALLER will show (default `limit`). Under hybrid the
+        pool `limit` is larger than `want`; the partial tiers run only when the exact
+        tiers found fewer than `want`, so a pool never admits a partial hit that RRF could
+        lift past a document holding every word.
+
+        THREE TIERS, each run only if the one before left room under `want`:
 
           1. every word of the query (the exact query this method always ran);
           2. every non-stop word (when that differs from 1): a question whose stop words
@@ -722,6 +727,7 @@ class FileBackend:
         if not terms:
             return {}, []
         cap = max(1, min(int(limit), 40))
+        need = max(1, min(int(want if want is not None else limit), cap))
         # d.* not f.*: reading a column off a contentless fts table returns NULL. Joining
         # on rowid for the same reason -- `f.id` is NULL too, so the old `d.id = f.id`
         # join would match zero rows and report an empty corpus.
@@ -761,10 +767,10 @@ class FileBackend:
 
         take(run(self._quote(terms), cap), lambda r: None)
         content = self._content_terms(terms)
-        if len(order) < cap and content != [t.lower() for t in terms]:
+        if len(order) < need and content != [t.lower() for t in terms]:
             take(run(self._quote(content), cap), lambda r: (len(content), len(content)))
-        if len(order) < cap and len(content) > 1:
-            found = run(" OR ".join(f'"{t}"' for t in content), cap + len(order))
+        if len(order) < need and len(content) > 1:
+            found = run(" OR ".join(self._quote([t]) for t in content), cap + len(order))
             counts = self._matched_counts(con, content, [r[KW_ROWID] for r in found])
             take(found, lambda r: (counts.get(r[KW_ROWID], 1), len(content)))
         return rows, order
@@ -780,7 +786,7 @@ class FileBackend:
         for t in content:
             for (rid,) in con.execute(
                     f"SELECT rowid FROM fts WHERE fts MATCH ? AND rowid IN ({marks})",
-                    [f'"{t}"', *rowids]):
+                    [FileBackend._quote([t]), *rowids]):
                 counts[rid] = counts.get(rid, 0) + 1
         return counts
 
@@ -887,7 +893,7 @@ class FileBackend:
             total = con.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
             pool = max(pool, SEMANTIC_FILTER_POOL, total)
         rows, kw_order = self._fts_rows(con, query, doc_type, issuing_body, pool,
-                                        issuing_body_slug, jurisdiction, tags)
+                                        issuing_body_slug, jurisdiction, tags, want=n)
         sem_chunks: dict = {}
 
         if not use_sem:
