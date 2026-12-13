@@ -229,3 +229,124 @@ def test_a_stale_index_in_its_own_directory_is_stale(tmp_path, monkeypatch):
     (root_of(cfg) / "docs" / "b.md").write_text(DOC_B.replace("Second", "Changed"))
     monkeypatch.setenv("CORPUS_EMBEDDINGS_DIR", str(out))
     assert verdict(cfg)["state"] == "stale"
+
+
+# ------------------------------------------------------------------ 2. a pinned model revision
+
+REV = "a" * 40
+OTHER_REV = "b" * 40
+
+
+class PinnedStub:
+    """An embedder that knows the revision it loaded, as the model2vec backend does."""
+    name, dim = "model2vec", 8
+
+    def __init__(self, model="org/model", revision=REV):
+        self.model, self.revision = model, revision
+
+    def encode(self, texts):
+        return np.ones((len(texts), 8), dtype=np.float32)
+
+
+def name_pin(cfg, *, backend="model2vec", model="org/model", revision=REV):
+    lines = f'  semantic_backend: "{backend}"\n  semantic_model: "{model}"\n'
+    if revision is not None:
+        lines += f'  semantic_model_revision: "{revision}"\n'
+    cfg.write_text(CORPUS_YML.format(extra=lines))
+
+
+def loads(monkeypatch, **kw):
+    monkeypatch.setattr(build_mod, "make_embedder", lambda *a, **k: PinnedStub(**kw))
+
+
+def test_config_carries_the_named_revision(corpus):
+    name_pin(corpus)
+    assert config_mod.load(corpus).semantic_model_revision == REV
+    name_pin(corpus, revision=None)
+    assert config_mod.load(corpus).semantic_model_revision is None
+
+
+@pytest.mark.parametrize("bad", ["main", "abc123", "A" * 40, "g" * 40, "a" * 41, 7, ["a"]])
+def test_a_revision_that_is_not_a_full_commit_hash_fails_at_load(corpus, bad):
+    corpus.write_text(CORPUS_YML.format(
+        extra=f'  semantic_model: "org/model"\n  semantic_model_revision: {bad!r}\n'))
+    with pytest.raises(ValueError, match="semantic_model_revision"):
+        config_mod.load(corpus)
+
+
+def test_a_revision_without_a_model_fails_at_load(corpus):
+    corpus.write_text(CORPUS_YML.format(extra=f'  semantic_model_revision: "{REV}"\n'))
+    with pytest.raises(ValueError, match="semantic_model_revision.*semantic_model"):
+        config_mod.load(corpus)
+
+
+def test_the_build_writes_an_index_when_the_loaded_model_is_at_the_named_revision(
+        corpus, monkeypatch):
+    name_pin(corpus)
+    loads(monkeypatch)
+    built(corpus, backend=None)
+    assert meta_of(corpus)["model_revision"] == REV
+
+
+def test_the_build_refuses_a_model_at_another_revision_and_writes_nothing(
+        corpus, monkeypatch, capsys):
+    name_pin(corpus)
+    loads(monkeypatch, revision=OTHER_REV)
+    assert build_mod.build(str(corpus)) == 1
+    err = capsys.readouterr().err
+    assert REV in err and OTHER_REV in err
+    assert not (corpus.parent / "embeddings").exists()
+
+
+def test_the_build_refuses_a_model_whose_revision_cannot_be_determined(
+        corpus, monkeypatch, capsys):
+    name_pin(corpus)
+    loads(monkeypatch, revision=None)
+    assert build_mod.build(str(corpus)) == 1
+    assert "cannot be determined" in capsys.readouterr().err
+    assert not (corpus.parent / "embeddings").exists()
+
+
+def test_a_corpus_that_names_no_revision_builds_whatever_revision_loads(corpus, monkeypatch):
+    name_pin(corpus, revision=None)
+    loads(monkeypatch, revision=None)
+    built(corpus, backend=None)
+    assert meta_of(corpus)["model_revision"] is None
+
+
+def test_the_pin_is_not_applied_to_a_model_a_flag_replaced(corpus, monkeypatch, capsys):
+    """The revision belongs to the model it was named with, as the model does to its backend."""
+    name_pin(corpus)
+    loads(monkeypatch, model="org/other", revision=OTHER_REV)
+    built(corpus, backend=None, model="org/other")
+    assert meta_of(corpus)["model"] == "org/other"
+    assert "revision" in capsys.readouterr().err
+
+
+def test_check_reports_a_revision_mismatch_like_the_other_provenance_fields(
+        corpus, monkeypatch, capsys):
+    name_pin(corpus)
+    loads(monkeypatch)
+    built(corpus, backend=None)
+    assert build_mod.check(str(corpus)) == 0
+    name_pin(corpus, revision=OTHER_REV)
+    assert build_mod.check(str(corpus)) == 1
+    err = capsys.readouterr().err
+    assert "model_revision" in err and REV in err and OTHER_REV in err
+
+
+@pytest.mark.parametrize("drop", ["null", "absent"])
+def test_check_fails_a_pinned_corpus_whose_index_records_no_revision(
+        corpus, monkeypatch, capsys, drop):
+    """A pin asks for proof. An index that cannot say which revision made it does not give it."""
+    name_pin(corpus, revision=None)
+    loads(monkeypatch, revision=None)
+    built(corpus, backend=None)
+    meta = meta_of(corpus)
+    if drop == "absent":
+        del meta["model_revision"]
+    (corpus.parent / "embeddings" / "meta.json").write_text(json.dumps(meta))
+    assert build_mod.check(str(corpus)) == 0, "nothing is pinned yet"
+    name_pin(corpus)
+    assert build_mod.check(str(corpus)) == 1
+    assert "model_revision" in capsys.readouterr().err

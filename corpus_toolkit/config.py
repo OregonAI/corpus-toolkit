@@ -203,6 +203,11 @@ class CorpusConfig:
     # `corpus-build-semantic-index --check` also fails an artifact built with another.
     semantic_backend: str | None = None
     semantic_model: str | None = None
+    # `plugins.semantic_model_revision` -- the commit (40 hex characters) of `semantic_model`
+    # the index must be built with (corpus-toolkit#256). None = not pinned. When set, a build
+    # whose model loaded at another revision, or at one it cannot name, writes nothing, and
+    # `--check` fails an artifact that does not record this revision.
+    semantic_model_revision: str | None = None
 
     def sibling(self, sibling_id: str) -> Sibling | None:
         return next((s for s in self.siblings if s.id == sibling_id), None)
@@ -1349,6 +1354,24 @@ def _validated_semantic_model(raw) -> str | None:
     return raw.strip()
 
 
+def _validated_semantic_model_revision(raw, model) -> str | None:
+    """Parse and CHECK `plugins.semantic_model_revision`, loudly: a full commit hash of the
+    model named in `plugins.semantic_model`, or absent. A branch or tag is refused because it
+    moves, and a short hash because the hub cache directory a build reads the loaded revision
+    from is always the full one; a pin that could never equal what was loaded would refuse
+    every build."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not re.fullmatch(r"[0-9a-f]{40}", raw):
+        raise ValueError(f"plugins.semantic_model_revision: {raw!r} is not a commit. Give the "
+                         f"full 40-character lowercase hash of the model's commit on the hub; "
+                         f"a branch or tag moves, so it pins nothing")
+    if not model:
+        raise ValueError("plugins.semantic_model_revision needs plugins.semantic_model: a "
+                         "revision is a revision of a named model")
+    return raw
+
+
 def _validated_extra_doc_types(raw) -> dict[str, bool]:
     """Parse and CHECK the top-level `schema:` section, loudly.
 
@@ -1593,6 +1616,9 @@ def load(config_path: str | Path) -> CorpusConfig:
         semantic_search_module=plugins.get("semantic_search_module"),
         semantic_backend=_validated_semantic_backend(plugins.get("semantic_backend")),
         semantic_model=_validated_semantic_model(plugins.get("semantic_model")),
+        semantic_model_revision=_validated_semantic_model_revision(
+            plugins.get("semantic_model_revision"),
+            _validated_semantic_model(plugins.get("semantic_model"))),
         retrieval_module=plugins.get("retrieval_module"),
         tools_module=plugins.get("tools_module"),
         index_headings=_validated_index_headings(raw.get("index_headings")),

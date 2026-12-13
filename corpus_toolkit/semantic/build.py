@@ -275,6 +275,23 @@ def resolve_backend_and_model(cfg, backend=None, model=None):
     return chosen, model
 
 
+def pinned_revision(cfg, backend, model) -> str | None:
+    """The revision this build must load, or None when it is not pinned (or the pin is not
+    this build's to apply).
+
+    `plugins.semantic_model_revision` is a revision OF the model corpus.yml names. When a flag
+    has replaced the model or the backend the pin is about something else, and applying it
+    would refuse every build; it is dropped with a note rather than silently."""
+    want = getattr(cfg, "semantic_model_revision", None)
+    if not want:
+        return None
+    if model == cfg.semantic_model and cfg.semantic_backend in (None, backend):
+        return want
+    print(f"note: corpus.yml pins the revision of {cfg.semantic_model!r}; this build uses "
+          f"{backend}/{model}, so the revision pin is not applied", file=sys.stderr)
+    return None
+
+
 def build(config_path: str, backend=None, limit=None, dim=384, model=None,
           out=None) -> int:
     import numpy as np
@@ -283,6 +300,14 @@ def build(config_path: str, backend=None, limit=None, dim=384, model=None,
         paths = paths[:limit]
     backend, model = resolve_backend_and_model(cfg, backend, model)
     emb = make_embedder(backend, dim, model)
+    pin = pinned_revision(cfg, backend, model)
+    if pin and getattr(emb, "revision", None) != pin:
+        got = getattr(emb, "revision", None)
+        print(f"refusing to write an index: corpus.yml pins {model or getattr(emb, 'model', None)!r} "
+              f"at revision {pin}, but the model this build loaded "
+              + (f"is at {got}" if got else "has a revision that cannot be determined")
+              + ". Nothing was written.", file=sys.stderr)
+        return 1
     # What the server may later trust instead of re-hashing the content. Taken before and
     # after the encoding: content that moved during the build is not vouched for. A --limit
     # build hashes a subset, which the server's whole-content hash would not equal.
@@ -393,6 +418,12 @@ def provenance_mismatches(cfg, meta: dict) -> list[str]:
         out.append(f"backend is {meta['backend']!r} but corpus.yml names {want_backend!r}")
     if want_model and meta.get("model") not in (None, want_model):
         out.append(f"model is {meta['model']!r} but corpus.yml names {want_model!r}")
+    want_rev = getattr(cfg, "semantic_model_revision", None)
+    if want_rev and meta.get("model_revision") != want_rev:
+        got = meta.get("model_revision")
+        out.append(f"model_revision is {got!r} but corpus.yml pins {want_rev!r}"
+                   + ("" if got else " (the index records no revision, so it cannot be shown "
+                                     "to be built from it)"))
     for key, now in (("chunk_chars", CHUNK_CHARS), ("chunk_overlap", OVERLAP)):
         if meta.get(key) not in (None, now):
             out.append(f"{key} (chunking) is {meta[key]!r} but this toolkit uses {now!r}")
