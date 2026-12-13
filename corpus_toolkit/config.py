@@ -197,6 +197,12 @@ class CorpusConfig:
     # `drift_pacing:` -- per-host interval, retry and waiting budget for the drift detector's
     # fetches (corpus-toolkit#224). Defaults when absent; see corpus_toolkit.sources.pacing.
     drift_pacing: "pacing_mod.Pacing" = dataclasses.field(default_factory=lambda: pacing_mod.Pacing())
+    # `plugins.semantic_backend` / `plugins.semantic_model` -- the embeddings backend and model
+    # this corpus's index is built with (corpus-toolkit#257). None = the corpus names nothing
+    # and the build's own default applies; `--backend` / `--model` override. When set,
+    # `corpus-build-semantic-index --check` also fails an artifact built with another.
+    semantic_backend: str | None = None
+    semantic_model: str | None = None
 
     def sibling(self, sibling_id: str) -> Sibling | None:
         return next((s for s in self.siblings if s.id == sibling_id), None)
@@ -1320,6 +1326,29 @@ def _validated_archetype(raw) -> str:
     return value
 
 
+def _validated_semantic_backend(raw) -> str | None:
+    """Parse and CHECK `plugins.semantic_backend`, loudly: one of the concrete backends.
+    `auto` is refused because it reads the BUILD host's GPU, which is the one thing a
+    corpus pinning its backend in config is trying not to depend on."""
+    from .semantic.embedders import NAMEABLE_BACKENDS
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or raw not in NAMEABLE_BACKENDS:
+        raise ValueError(f"plugins.semantic_backend: {raw!r} is not a backend a corpus can "
+                         f"name. Legal values: {', '.join(NAMEABLE_BACKENDS)}")
+    return raw
+
+
+def _validated_semantic_model(raw) -> str | None:
+    """Parse and CHECK `plugins.semantic_model`, loudly: a non-empty string or absent."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"plugins.semantic_model: {raw!r} is not a model id; give a "
+                         f"non-empty string such as 'minishlab/potion-retrieval-32M'")
+    return raw.strip()
+
+
 def _validated_extra_doc_types(raw) -> dict[str, bool]:
     """Parse and CHECK the top-level `schema:` section, loudly.
 
@@ -1562,6 +1591,8 @@ def load(config_path: str | Path) -> CorpusConfig:
         extraction_module=plugins.get("extraction_module"),
         citation_module=plugins.get("citation_module"),
         semantic_search_module=plugins.get("semantic_search_module"),
+        semantic_backend=_validated_semantic_backend(plugins.get("semantic_backend")),
+        semantic_model=_validated_semantic_model(plugins.get("semantic_model")),
         retrieval_module=plugins.get("retrieval_module"),
         tools_module=plugins.get("tools_module"),
         index_headings=_validated_index_headings(raw.get("index_headings")),

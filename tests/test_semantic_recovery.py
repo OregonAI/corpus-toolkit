@@ -474,7 +474,16 @@ def test_corpus_overview_reports_semantic_and_follows_recovery(corpus, encoder, 
 
     # corpus_overview never loads or probes: it is the cheap front door a gateway fans out
     # under a deadline.
-    sem = fw.corpus_overview()["semantic"]
+    # `index` (does the index match the content, #257) is its own block with its own tests
+    # in test_semantic_provenance.py; it moves once, checking -> a verdict, so it is taken
+    # out here to keep this test about the load state.
+    def overview_semantic():
+        sem = dict(fw.corpus_overview()["semantic"])
+        assert "index" in sem
+        sem.pop("index")
+        return sem
+
+    sem = overview_semantic()
     assert sem == {"available": False, "encoder_model": None,
                    "reason": "not loaded yet (loads on the first search)"}
     assert calls == [], "corpus_overview loaded the artifact"
@@ -482,16 +491,16 @@ def test_corpus_overview_reports_semantic_and_follows_recovery(corpus, encoder, 
     # Keyword-only meanwhile: the semantic match has no keyword overlap, so it is absent.
     hits = fw.backend.search("public records", mode="hybrid")
     assert "ors-2.020" not in [h["id"] for h in hits]
-    sem = fw.corpus_overview()["semantic"]
+    sem = overview_semantic()
     assert sem["available"] is False
     assert sem["reason"].startswith("query encoder unavailable")
     assert sem["retrying"] is True
-    assert fw.corpus_overview()["semantic"] == sem, \
+    assert overview_semantic() == sem, \
         "the semantic block must not change between calls (parity tooling diffs it)"
 
     encoder.start()
     hits = fw.backend.search("public records", mode="hybrid")
-    sem = fw.corpus_overview()["semantic"]
+    sem = overview_semantic()
     assert sem == {"available": True, "reason": None, "encoder_model": MODEL}
     hits = fw.backend.search("public records", mode="hybrid")
     assert [h["id"] for h in hits][:1] == ["ors-2.020"], \

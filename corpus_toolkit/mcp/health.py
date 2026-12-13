@@ -175,8 +175,25 @@ def _encoder(meta: dict | None, env) -> tuple[dict, str | None]:
     return report, None
 
 
-def check(config, *, deep: bool = True, env=None) -> tuple[bool, dict]:
-    """Run the health rules. Returns (healthy, JSON-able body)."""
+def _index_state(semantic_status) -> dict | None:
+    if not callable(semantic_status):
+        return None
+    try:
+        idx = semantic_status().get("index")
+    except Exception:                                          # noqa: BLE001
+        return None
+    return dict(idx) if isinstance(idx, dict) else None
+
+
+def check(config, *, deep: bool = True, env=None,
+          semantic_status=None) -> tuple[bool, dict]:
+    """Run the health rules. Returns (healthy, JSON-able body).
+
+    `semantic_status` is the running index's `status()` (a callable); its `index` block, whether
+    the index matches the content served (corpus-toolkit#257), is reported as `semantic_index`.
+    It is information, never a failure: a stale index is still served, and the owner has not
+    decided whether stale should fail the probe. Absent (the module-level callers, a corpus
+    with its own semantic module) it is null."""
     env = os.environ if env is None else env
     if not deep:
         return True, {"ok": True, "deep": False}
@@ -203,6 +220,7 @@ def check(config, *, deep: bool = True, env=None) -> tuple[bool, dict]:
 
     if getattr(config, "semantic_search_module", None):
         body["semantic"] = "on"
+        body["semantic_index"] = _index_state(semantic_status)
         report, meta, err = _embeddings(config)
         body["embeddings"] = report
         if err:
@@ -213,6 +231,7 @@ def check(config, *, deep: bool = True, env=None) -> tuple[bool, dict]:
             failures.append(err)
     else:
         body["semantic"] = "off"
+        body["semantic_index"] = None
         body["embeddings"] = None
         body["encoder"] = None
 
@@ -232,7 +251,7 @@ def proxied(headers) -> bool:
     return any(h in headers for h in PROXY_HEADERS)
 
 
-def mount(app, config, mcp_path: str) -> str:
+def mount(app, config, mcp_path: str, semantic_status=None) -> str:
     """Add the healthz route to a built streamable-HTTP app; returns the path it is at.
 
     Added as a route on the app itself, not through the MCP SDK, so it sits outside the
@@ -266,7 +285,8 @@ def mount(app, config, mcp_path: str) -> str:
                  "error": "the deep check is answered only to direct (unproxied) callers; "
                           "use ?deep=0 for a liveness answer"},
                 status_code=403)
-        ok, body = await run_in_threadpool(check, config, deep=True)
+        ok, body = await run_in_threadpool(check, config, deep=True,
+                                           semantic_status=semantic_status)
         return JSONResponse(body, status_code=200 if ok else 503)
 
     path = healthz_path(mcp_path)
