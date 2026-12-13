@@ -79,6 +79,8 @@ class Hub:
                     return self._plain(503, b"busy")
                 if fault == "429":
                     return self._plain(429, b"slow down", Retry_After="7")
+                if fault == "416":
+                    return self._plain(416, b"unsatisfiable")
                 if fault == "403-challenge":
                     return self._plain(403, b"challenge", cf_mitigated="challenge")
                 start, code = 0, 200
@@ -464,6 +466,31 @@ def test_a_partial_file_longer_than_the_file_is_discarded(hub, tmp_path):
     (tmp_path / "model" / "config.json.part").write_bytes(b"x" * 500)
     assert run(hub, tmp_path) == 0
     assert tree(tmp_path / "model") == FILES
+
+
+def test_a_416_for_a_partial_file_restarts_it_from_byte_zero(hub, tmp_path, waits):
+    write_manifest(hub, tmp_path)
+    import shutil
+    shutil.rmtree(tmp_path / "model")
+    (tmp_path / "model").mkdir()
+    (tmp_path / "model" / "model.safetensors.part").write_bytes(FILES["model.safetensors"][:1000])
+    hub.faults["model.safetensors"] = ["416"]
+    assert run(hub, tmp_path) == 0
+    assert tree(tmp_path / "model") == FILES
+    assert not (tmp_path / "model" / "model.safetensors.part").exists()
+
+
+def test_a_host_that_always_answers_416_ends_the_run_instead_of_looping(
+        hub, tmp_path, waits, capsys):
+    write_manifest(hub, tmp_path)
+    import shutil
+    shutil.rmtree(tmp_path / "model")
+    (tmp_path / "model").mkdir()
+    (tmp_path / "model" / "config.json.part").write_bytes(b"{")
+    hub.faults["config.json"] = ["416"] * 50
+    assert run(hub, tmp_path) == 1
+    assert waits == [1.0, 2.0, 4.0]
+    assert "416" in capsys.readouterr().err
 
 
 def test_requests_carry_the_toolkits_crawler_identity_and_no_credentials(hub, tmp_path):

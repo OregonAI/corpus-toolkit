@@ -118,7 +118,9 @@ def _open(url: str, ua: str, start: int = 0):
         if code in (500, 502, 503, 504):
             raise _Retryable(f"HTTP {code}") from None
         if code == 416:
-            raise _Retryable("HTTP 416 (range not satisfiable)", progress=True) from None
+            # Nothing on disk changes on a 416, so it is not progress: it counts against the
+            # schedule, and `_download` drops the partial file so the next try starts at 0.
+            raise _Retryable("HTTP 416 (range not satisfiable)") from None
         if code in (401, 403):
             raise FetchModelError(f"{url}: HTTP {code}, refused. Recorded; not retried") from None
         raise FetchModelError(f"{url}: HTTP {code}") from None
@@ -172,7 +174,12 @@ def _download(url: str, ua: str, part: Path, size: int | None) -> None:
             have = 0
         if size is not None and have == size:
             return
-        resp = _open(url, ua, have)
+        try:
+            resp = _open(url, ua, have)
+        except _Retryable as e:
+            if have and "416" in str(e):
+                part.unlink(missing_ok=True)
+            raise
         with resp:
             if have and resp.status == 206:
                 m = re.match(r"bytes (\d+)-", resp.headers.get("Content-Range", ""))
