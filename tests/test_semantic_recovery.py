@@ -477,6 +477,10 @@ def test_corpus_overview_reports_semantic_and_follows_recovery(corpus, encoder, 
     # `index` (does the index match the content, #257) is its own block with its own tests
     # in test_semantic_provenance.py; it moves once, checking -> a verdict, so it is taken
     # out here to keep this test about the load state.
+    # Settled first, so the stability assertions below compare the whole block, `index`
+    # included: it changes once, and only before this wait returns.
+    assert fw._semantic.wait_for_freshness(10)
+
     def overview_semantic():
         sem = dict(fw.corpus_overview()["semantic"])
         assert "index" in sem
@@ -495,7 +499,8 @@ def test_corpus_overview_reports_semantic_and_follows_recovery(corpus, encoder, 
     assert sem["available"] is False
     assert sem["reason"].startswith("query encoder unavailable")
     assert sem["retrying"] is True
-    assert overview_semantic() == sem, \
+    assert overview_semantic() == sem and \
+        fw.corpus_overview()["semantic"] == fw.corpus_overview()["semantic"], \
         "the semantic block must not change between calls (parity tooling diffs it)"
 
     encoder.start()

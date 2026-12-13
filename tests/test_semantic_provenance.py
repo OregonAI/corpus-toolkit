@@ -361,3 +361,58 @@ def test_healthz_shows_the_state_without_failing_on_stale(corpus):
     ok, body = health.check(cfg, env={"MIN_DOCS": "0"}, semantic_status=ix.status)
     assert body["semantic_index"]["state"] == "stale"
     assert not any("stale" in f for f in body["failures"]), "warn, not fail"
+
+
+# ------------------------------------------------- review fixes (corpus-toolkit#257)
+
+def test_no_content_files_is_unknown_not_stale(corpus):
+    """A server that sees no content (wrong content_roots, an image shipping no markdown)
+    cannot say the index is stale: it has nothing to compare against."""
+    built(corpus)
+    for p in (corpus.parent.parent / "docs").glob("*.md"):
+        p.unlink()
+    ix = search_mod.make(config_mod.load(corpus))
+    assert ix.wait_for_freshness(10)
+    state = ix.status()["index"]
+    assert state["state"] == "unknown"
+    assert "no content files" in state["reason"]
+
+
+def test_the_server_hands_its_live_index_state_to_healthz(corpus):
+    """The wiring main() relies on: the built server exposes its framework, whose status
+    reports the verdict. A rename on either side would leave healthz null forever."""
+    from corpus_toolkit.mcp.server import build_server
+    built(corpus)
+    mcp = build_server(config_mod.load(corpus))
+    fw = mcp.corpus_framework
+    assert fw._semantic.wait_for_freshness(10)
+    assert fw._semantic_status()["index"] == {"state": "current"}
+
+
+def test_sentence_transformers_records_the_revision_after_the_model_loads(monkeypatch):
+    """On a cold cache the revision only exists once the model has been fetched, so the
+    lookup must come after the load (it read the cache before, and recorded null)."""
+    import sys
+    import types
+    from corpus_toolkit.semantic import embedders
+    downloaded = {"done": False}
+
+    class FakeST:
+        def __init__(self, model, device=None):
+            downloaded["done"] = True
+
+        def half(self):
+            pass
+
+        def get_embedding_dimension(self):
+            return 4
+
+    st = types.ModuleType("sentence_transformers")
+    st.SentenceTransformer = FakeST
+    torch = types.ModuleType("torch")
+    torch.cuda = types.SimpleNamespace(is_available=lambda: False)
+    monkeypatch.setitem(sys.modules, "sentence_transformers", st)
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setattr(embedders, "hub_revision",
+                        lambda m: "abc123" if downloaded["done"] else None)
+    assert embedders.SentenceTransformerEmbedder("some/model").revision == "abc123"

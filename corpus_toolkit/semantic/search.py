@@ -406,6 +406,9 @@ class SemanticIndex:
                 return
             try:
                 now = self._content_fp()
+            except NoContentFiles:
+                self._set_fresh("unknown", reason="no content files found to compare against")
+                return
             except Exception as e:                              # noqa: BLE001
                 self._set_fresh("unknown", reason="content fingerprint could not be computed "
                                                   f"({type(e).__name__})")
@@ -643,14 +646,30 @@ class SemanticIndex:
         return (vecs @ q) if vecs.dtype == np.float32 else (vecs.astype(np.float32) @ q)
 
 
+class NoContentFiles(Exception):
+    """The content fingerprint was asked of a corpus whose content roots hold no documents."""
+
+
 def make(config) -> SemanticIndex:
     """The seam `CorpusFramework` prefers: one index per CORPUS, path from its config.
 
     It also starts the freshness check (corpus-toolkit#257) on a background thread: the
-    content fingerprint is computed from the corpus's own files by the builder's rules."""
+    content fingerprint is computed from the corpus's own files by the builder's rules.
+
+    Every call starts that thread, short-lived scripts (benches, smoke checks) included; it
+    is a daemon, so it never holds a process open, but on a very large corpus it burns CPU
+    for about a minute and a half. Such scripts should build `SemanticIndex(directory)`
+    directly, which asks no freshness question."""
+    from ..repo import content_files
     from .build import content_fingerprint
-    return SemanticIndex(artifact_dir(config),
-                         content_fingerprint=lambda: content_fingerprint(config))
+
+    def fingerprint():
+        # Nothing to hash is not a stale index: say `unknown`, not a mismatch.
+        if next(iter(content_files(config)), None) is None:
+            raise NoContentFiles()
+        return content_fingerprint(config)
+
+    return SemanticIndex(artifact_dir(config), content_fingerprint=fingerprint)
 
 
 # --------------------------------------------------------- module-level compatibility

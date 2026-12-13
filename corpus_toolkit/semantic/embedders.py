@@ -125,9 +125,11 @@ class SentenceTransformerEmbedder:
         import torch
         from sentence_transformers import SentenceTransformer
         self.model = model or DEFAULT_MODEL
-        self.revision = hub_revision(self.model)
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self._m = SentenceTransformer(self.model, device=self.device)
+        # After the load, not before: the lookup reads the local cache, which on a cold
+        # host (a fresh image or CI build) only holds the model once it has been fetched.
+        self.revision = hub_revision(self.model)
         if self.device == "cuda":
             self._m.half()
         get_dim = getattr(self._m, "get_embedding_dimension", None) or \
