@@ -681,3 +681,172 @@ def test_the_build_never_encodes_through_a_remote_encoder_for_the_static_backend
     monkeypatch.setenv("CORPUS_SEMANTIC_ENCODER_URL", "http://127.0.0.1:9")
     built(corpus, backend=None)
     assert loaded == [MODEL_ID]
+
+
+# ------------------------------- 6. an image's tree is dirty by missing tracked files (#256)
+#
+# Every real corpus image is built from a context whose .dockerignore drops thousands of
+# TRACKED files (snapshots, .github), so `git status` there lists deletions and is never
+# empty. The record must still apply, and must never be trusted wrongly.
+
+NON_CONTENT = ["_meta/snapshots/s1.html", "_meta/snapshots/s2.html", ".github/ci.yml",
+               "docs/_index.md", "docs/notes.json"]
+
+
+def image_like(cfg, drop=tuple(NON_CONTENT)):
+    """Track extra non-content files, commit, then delete `drop` from the work tree, as a
+    docker context that excludes them does. The checkout keeps its .git."""
+    root = root_of(cfg)
+    for rel in NON_CONTENT:
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"tracked {rel}\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "non-content files")
+    for rel in drop:
+        (root / rel).unlink()
+    return root
+
+
+def test_a_tree_dirty_only_by_missing_non_content_files_is_recorded_and_trusted(
+        corpus, no_recompute):
+    image_like(corpus)
+    built(corpus)
+    assert meta_of(corpus)["content_state"], "recorded although git status lists deletions"
+    assert verdict(corpus) == {"state": "current", "determined": "recorded"}
+
+
+def test_the_same_deletions_at_build_and_serve_are_trusted_through_a_copy(
+        tmp_path, monkeypatch, no_recompute):
+    """The final image stage is a second copy of the same context: a different directory,
+    the same files missing."""
+    import shutil
+    corpus = make_corpus(tmp_path / "first-stage")
+    image_like(corpus)
+    built(corpus, out=str(tmp_path / "idx"))
+    copy = tmp_path / "second-stage"
+    shutil.copytree(root_of(corpus), copy)
+    monkeypatch.setenv("CORPUS_EMBEDDINGS_DIR", str(tmp_path / "idx"))
+    assert verdict(copy / "_meta" / "corpus.yml") == {
+        "state": "current", "determined": "recorded"}
+
+
+def test_a_content_file_modified_after_the_record_falls_back_and_says_stale(corpus):
+    root = image_like(corpus)
+    built(corpus)
+    (root / "docs" / "b.md").write_text(DOC_B.replace("Second", "Changed"))
+    got = verdict(corpus)
+    assert got["state"] == "stale" and got["determined"] == "computed"
+
+
+def test_a_content_file_deleted_after_the_record_falls_back_and_says_stale(corpus):
+    root = image_like(corpus)
+    built(corpus)
+    (root / "docs" / "b.md").unlink()
+    got = verdict(corpus)
+    assert got["state"] == "stale" and got["determined"] == "computed"
+
+
+def test_an_untracked_content_file_added_after_the_record_falls_back(corpus):
+    root = image_like(corpus)
+    built(corpus)
+    (root / "docs" / "c.md").write_text(
+        '---\nid: doc-c\ntitle: C\ndoc_type: statute\n---\n\n## Full text\n\nThird.\n')
+    got = verdict(corpus)
+    assert got["state"] == "stale" and got["determined"] == "computed"
+
+
+def test_a_different_set_of_deleted_files_at_serve_falls_back_to_computing(corpus):
+    root = image_like(corpus)
+    built(corpus)
+    (root / "_meta/snapshots/s1.html").write_text("restored\n")     # one fewer deletion
+    got = verdict(corpus)
+    assert got == {"state": "current", "determined": "computed"}
+    (root / "_meta/snapshots/s1.html").unlink()
+    (root / "README.md").write_text("untracked and not content\n")  # one more dirty entry
+    assert verdict(corpus) == {"state": "current", "determined": "computed"}
+
+
+def test_a_content_file_deleted_at_build_time_records_nothing(corpus):
+    """A deleted content file is content that is not being served: not a non-content deletion."""
+    root = image_like(corpus)
+    (root / "docs" / "b.md").unlink()
+    built(corpus)
+    assert "content_state" not in meta_of(corpus)
+
+
+def test_a_content_file_modified_at_build_time_records_nothing(corpus):
+    root = image_like(corpus)
+    (root / "docs" / "b.md").write_text(DOC_B.replace("Second", "Edited"))
+    built(corpus)
+    assert "content_state" not in meta_of(corpus)
+
+
+def test_an_untracked_file_at_build_time_records_nothing(corpus):
+    image_like(corpus)
+    (root_of(corpus) / "stray.txt").write_text("not tracked\n")
+    built(corpus)
+    assert "content_state" not in meta_of(corpus)
+
+
+def test_a_staged_deletion_at_build_time_records_nothing(corpus):
+    """Only an unstaged deletion of a tracked file is the shape a docker context makes."""
+    root = image_like(corpus, drop=())
+    git(root, "rm", "-q", "_meta/snapshots/s1.html")
+    built(corpus)
+    assert "content_state" not in meta_of(corpus)
+
+
+def test_a_deleted_corpus_config_at_build_time_records_nothing(corpus):
+    """The config's headings decide what is hashed; a corpus that lost it is not vouched for."""
+    cfg = config_mod.load(corpus)
+    image_like(corpus)
+    assert build_mod.content_record(cfg) is not None
+    corpus.unlink()
+    assert build_mod.content_record(cfg) is None
+
+
+def test_a_git_that_cannot_be_run_records_nothing(corpus, monkeypatch):
+    image_like(corpus)
+    monkeypatch.setenv("PATH", "/nonexistent")
+    assert build_mod.content_record(config_mod.load(corpus)) is None
+
+
+def test_a_git_status_that_fails_on_a_dirty_tree_records_nothing(corpus):
+    image_like(corpus)
+    (root_of(corpus) / ".git" / "index").write_bytes(b"garbage")
+    assert build_mod.content_record(config_mod.load(corpus)) is None
+
+
+def test_a_limited_build_in_a_dirty_tree_records_nothing(corpus):
+    image_like(corpus)
+    built(corpus, limit=1)
+    assert "content_state" not in meta_of(corpus)
+
+
+def _corpus_in_subdirectory(tmp_path):
+    """A corpus whose root is a subdirectory of its git repository: porcelain paths are
+    relative to the repository root, not to the corpus root."""
+    repo = tmp_path / "repo"
+    cfg = make_corpus(repo / "corpus", repo=False)
+    (repo / "corpus" / "_meta" / "snapshots").mkdir()
+    (repo / "corpus" / "_meta" / "snapshots" / "s1.html").write_text("tracked\n")
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "content")
+    return repo, cfg
+
+
+def test_a_corpus_in_a_repository_subdirectory_is_recorded_when_only_non_content_is_missing(
+        tmp_path):
+    repo, cfg = _corpus_in_subdirectory(tmp_path)
+    (repo / "corpus" / "_meta" / "snapshots" / "s1.html").unlink()
+    assert build_mod.content_record(config_mod.load(cfg)) is not None
+
+
+def test_a_deleted_content_file_is_refused_when_the_corpus_is_in_a_repository_subdirectory(
+        tmp_path):
+    repo, cfg = _corpus_in_subdirectory(tmp_path)
+    (repo / "corpus" / "_meta" / "snapshots" / "s1.html").unlink()
+    (repo / "corpus" / "docs" / "b.md").unlink()
+    assert build_mod.content_record(config_mod.load(cfg)) is None

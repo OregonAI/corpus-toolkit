@@ -27,18 +27,40 @@ request or startup waits for it. `GET <path>/healthz` reports the same under `se
 (warn or fail is an owner decision pending in #256). Unless the build recorded the content it hashed (below), the check recomputes `corpus_fingerprint` over the whole corpus: see
 `docs/semantic.md` for what that costs on the largest one.
 
+### Fixed — the recorded content state is judged against the corpus root when the corpus is in a repository subdirectory (corpus-toolkit#256)
+
+`git status` paths are relative to the repository root; `build.content_record` read them as corpus-root paths, so in a corpus kept in a subdirectory a deleted content file was not recognised as content. It is now (the record was never trusted wrongly, because the status digest is inside `content_state`).
+
+### Changed — the release gate runs the template's model fetch and index build (corpus-toolkit#256, third piece)
+
+`contract_smoke.py`'s step "the template's own Dockerfile build commands" now runs the template's `corpus-fetch-semantic-model` and
+`corpus-build-semantic-index` lines and the final stage's document-count check, which it could not before (it would have turned the gate red the day
+corpus-template#55 merged: no `model2vec`, `/model` and `/embeddings` at the runner's root, a 300 s step limit for a 129 MB download). The workflow installs
+`.[mcp,test,semantic-build]`; the gate reads the extras the template's skipped `pip install` step names and fails, naming the extra, when one is undeclared
+or its package is not installed at the pinned version; every absolute directory a step passes as `--dest`, `--out` or `--model-path` is moved, in every
+step, under a scratch directory beside the scratch corpus (and each move is printed); the fetch step has a 900 s limit, every other step still 300 s, and the
+job 30 minutes (15 before). Nothing is skipped without being printed with its reason. The gate's only added network use is the one pinned model fetch, with the
+fetch's own retry rules; it passes against the template's current `main` Dockerfile (no such steps) and the prepared one.
+
 ### Added — everything a corpus image build needs to build and trust its own embeddings index (corpus-toolkit#256, second piece after #257)
 
 **A server that can prove its index is current no longer hashes the content at start.** `corpus_fingerprint` over the largest
 corpus (83,975 documents) takes about 88 s of one thread after every start (measured again: 89.7 s and 91.4 s). The build now
 records, beside the unchanged `fingerprint`, `content_state` (`repo_state`: git HEAD plus a digest of `git status`, the key the full-text
 cache `ensure_index` already uses) and `content_listing` (a digest of every content file's path and size) in `meta.json`. The start-up check trusts the
-recorded fingerprint only when both equal what the server sees now; otherwise it hashes exactly as before. The record is written only from a **clean** git
-checkout, a whole-corpus (not `--limit`) build, and content that did not move during the build, because `git status` names a modified path, not its bytes.
-So an image (the checkout it was built from) is judged from the record and a dev checkout whose files changed recomputes. `corpus_overview().semantic.index`
+recorded fingerprint only when both equal what the server sees now; otherwise it hashes exactly as before. The record is written only from a git checkout that is
+**clean, or dirty only by unstaged deletions of tracked files that are not content** (what every real image is: its `.dockerignore` drops thousands of tracked
+snapshot and CI files, so `git status` is never empty there), a whole-corpus (not `--limit`) build, and content that did not move during the build. A
+modified, added, untracked, staged or renamed path, a deleted content file or the deleted `corpus.yml` is refused, because `git status` names a modified path, not its bytes.
+`content_state` digests the status, so the same deletions at serve give the same state and any other dirty set gives another, which hashes.
+So an image (copies of the one context it was built from) is judged from the record and a dev checkout whose files changed recomputes. `corpus_overview().semantic.index`
 gains `determined`: `recorded` or `computed` on `current` and `stale` (the `index` block is itself unreleased since #257, so no released shape changes).
 Measured on that corpus with an index built to a scratch `--out` (hashing backend), start to `current`: 89.7 s and 91.4 s before (two runs), 2.3 s and 2.5 s after (two runs).
 An index without the two fields loads and is judged as before; `--check` still always hashes.
+The first version of this record (a clean tree only) never applied in a real image: states-government-it's image lists 4,715 tracked deletions and
+states-career-technical-education's 3,688, so `determined` was `computed` in both. Measured on the first of them, built and run as a container
+(toolkit built from this branch): `current`, `determined: "recorded"`, about 1 s from container start; the same image with one word of one document changed:
+`stale`, `determined: "computed"`, about 8.6 s.
 
 **`plugins.semantic_model_revision`** in `_meta/corpus.yml`: the commit (40 lowercase hex characters; a branch or tag is refused at load; needs `semantic_model`)
 the index must be built with. When named, `corpus-build-semantic-index` writes nothing if the model it loaded is at another revision or at one it cannot name, and
