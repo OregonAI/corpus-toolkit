@@ -33,10 +33,16 @@ unavailable, the shipped module also reports `retrying` (false once a failure is
 to heal without a restart) and, once the vectors have loaded, `artifact_model`. The block is
 the **cached** state: `corpus_overview` never loads the artifact or probes the encoder, so
 before this server's first search it reads `not loaded yet (loads on the first search)`. It
-holds nothing that changes from call to call. A transient failure is retried, so `false` is
+holds nothing that changes from call to call (one exception, below). A transient failure is retried, so `false` is
 a current state, not a verdict for the life of the server. A corpus-supplied module without
 `status()` is reported from its `available()`, with no reason (or the exception type, if
 `available()` raises). Additive; the contract stays v1.
+
+`semantic.index` (corpus-toolkit#257, shipped module only; additive) says whether the index matches the content this server serves:
+`{"state": "checking"}` while a one-off background check runs, then `{"state": "current"}`,
+`{"state": "stale", "content_fingerprint": "<12 chars>", "index_fingerprint": "<12 chars>"}` or
+`{"state": "unknown", "reason": "…"}`. It changes once per process, when the check finishes, and is independent of
+`available`: a stale index is still served.
 
 ### `search_corpus(query, doc_type?, issuing_body?, limit?, mode?, jurisdiction?, tags?)`
 Full-corpus search. Returns a ranked **list** of hits with `id`, `title`,
@@ -1093,8 +1099,12 @@ readiness pulls every replica.
 ```json
 {"ok": true, "deep": true, "fts_docs": 83750, "fts_min_docs": 50000, "head": "<sha>",
  "semantic": "on", "embeddings": {"n_chunks": 211102, "model": "BAAI/bge-m3", "dim": 1024},
+ "semantic_index": {"state": "current"},
  "encoder": {"reachable": true, "model_match": true}, "failures": []}
 ```
+
+`semantic_index` is the `semantic.index` block of `corpus_overview` (null when the corpus has no semantic module, or its module
+reports none). It is information, not a check: `stale` does not fail the probe (corpus-toolkit#257).
 
 `head` is the commit the FTS index was built at, read from the index (no git subprocess).
 `?deep=0` answers `{"ok": true, "deep": false}` without reading anything, on the event loop

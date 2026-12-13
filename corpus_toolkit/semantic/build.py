@@ -24,7 +24,22 @@ The artifact is three files in `_meta/embeddings/`:
 
     vectors.i8.npy   int8 [n_chunks, dim], each row L2-normalized x 127
     chunks.jsonl     one object per ROW, in row order: {doc_id, heading, ordinal, preview}
-    meta.json        {backend, model, dim, granularity, n_chunks, fingerprint, ...}
+    meta.json        {backend, model, model_revision, dim, granularity, n_chunks,
+                      fingerprint, chunk_chars, chunk_overlap, ...}
+
+WHAT AN INDEX SAYS IT WAS BUILT FROM (corpus-toolkit#257). `meta.json` records the backend,
+the model id, the model's revision (the hub commit, when the backend can know it; null
+otherwise, never guessed) and the chunking. `fingerprint` is the CONTENT hash and nothing
+else: its value for unchanged content is the one every index in service was built with, so
+it is frozen. The provenance fields are compared one by one, never folded into it.
+
+WHICH BACKEND AND MODEL. `plugins.semantic_backend` and `plugins.semantic_model` in
+`_meta/corpus.yml` name them for the corpus; `--backend` / `--model` override, and a corpus
+that names nothing builds with the defaults it always had. `--check` exits non-zero when the
+content differs, or -- only for a corpus that names a backend or a model -- when the artifact
+was built with another backend or model, or with other chunking than this toolkit uses. An
+artifact from before these fields existed has no revision and is judged on what it does
+carry; one with no `fingerprint` at all is a failure, as before.
 
 Row -> doc_id is POSITIONAL: row i is line i of chunks.jsonl. The only integrity check is a
 length comparison at load, so the two files must be written together or not at all.
@@ -136,9 +151,9 @@ def corpus_fingerprint(paths, body_headings=None) -> str:
     """Hash of (doc_id + embeddable text). Changes when the content changes, not on
     unrelated commits -- so --check can detect staleness without re-embedding.
 
-    NOTE it does not cover the MODEL. Swapping models leaves the fingerprint identical and
-    --check will call a stale artifact current; a model change has to be applied by
-    rebuilding deliberately.
+    It does not cover the MODEL or the chunking, and its value for unchanged content must
+    never move (every index in service carries it). Those are recorded beside it in
+    meta.json and compared by `provenance_mismatches`.
     """
     h = hashlib.sha256()
     for p in sorted(paths):
@@ -153,6 +168,21 @@ def corpus_fingerprint(paths, body_headings=None) -> str:
 def quantize_int8(vecs):
     import numpy as np
     return np.clip(np.rint(vecs * 127.0), -127, 127).astype(np.int8)
+
+
+def _body_headings(cfg):
+    plugins = getattr(cfg, "raw", {}).get("plugins") if hasattr(cfg, "raw") else None
+    if isinstance(plugins, dict):
+        bh = plugins.get("semantic_body_headings")
+        if isinstance(bh, list) and bh:
+            return bh
+    return None
+
+
+def content_fingerprint(cfg) -> str:
+    """`corpus_fingerprint` of everything this corpus serves, by the rules the builder uses.
+    The serve side calls this to ask whether its index matches its content."""
+    return corpus_fingerprint(list(content_files(cfg)), _body_headings(cfg))
 
 
 def _paths_and_dir(config_path: str, out: str | None = None):
@@ -176,12 +206,7 @@ def _paths_and_dir(config_path: str, out: str | None = None):
     points elsewhere is only reported, so the operator can see the two differ.
     """
     cfg = config_mod.load(config_path)
-    body_headings = None
-    plugins = getattr(cfg, "raw", {}).get("plugins") if hasattr(cfg, "raw") else None
-    if isinstance(plugins, dict):
-        bh = plugins.get("semantic_body_headings")
-        if isinstance(bh, list) and bh:
-            body_headings = bh
+    body_headings = _body_headings(cfg)
     d = Path(out) if out else cfg.root / "_meta" / "embeddings"
     if not d.is_absolute():
         d = cfg.root / d
@@ -195,12 +220,27 @@ def _paths_and_dir(config_path: str, out: str | None = None):
     return cfg, list(content_files(cfg)), d, body_headings
 
 
-def build(config_path: str, backend="auto", limit=None, dim=384, model=None,
+def resolve_backend_and_model(cfg, backend=None, model=None):
+    """(backend, model) for a build: the flag, else what corpus.yml names, else the default.
+
+    A model named in corpus.yml belongs to the backend named there. When `--backend` asks
+    for a different one, the corpus's model is not carried over to it: `potion-retrieval-32M`
+    handed to `sentence-transformers` would be a different thing, silently."""
+    named_backend = getattr(cfg, "semantic_backend", None)
+    named_model = getattr(cfg, "semantic_model", None)
+    chosen = backend or named_backend or "auto"
+    if model is None and (backend is None or backend == named_backend):
+        model = named_model
+    return chosen, model
+
+
+def build(config_path: str, backend=None, limit=None, dim=384, model=None,
           out=None) -> int:
     import numpy as np
     cfg, paths, emb_dir, body_headings = _paths_and_dir(config_path, out)
     if limit:
         paths = paths[:limit]
+    backend, model = resolve_backend_and_model(cfg, backend, model)
     emb = make_embedder(backend, dim, model)
 
     ids, headings, ordinals, texts, previews = [], [], [], [], []
@@ -240,6 +280,9 @@ def build(config_path: str, backend="auto", limit=None, dim=384, model=None,
     (emb_dir / "meta.json").write_text(json.dumps({
         "backend": emb.name,
         "model": getattr(emb, "model", None),
+        # The hub commit the model was loaded at, when the backend can know it; null when it
+        # cannot (hashing, a local directory, a remote encoder). Never invented.
+        "model_revision": getattr(emb, "revision", None),
         "dim": int(emb.dim),
         "granularity": "chunk",
         "n_chunks": n,
@@ -273,18 +316,48 @@ def check(config_path: str, out=None) -> int:
               f"`python3 -m corpus_toolkit.semantic.build --config {config_path} "
               f"--backend {meta.get('backend')}`", file=sys.stderr)
         return 1
+    problems = provenance_mismatches(cfg, meta)
+    if problems:
+        print("embeddings were built from something other than this corpus now names: "
+              + "; ".join(problems) + f" — rebuild with `python3 -m corpus_toolkit.semantic"
+              f".build --config {config_path}`", file=sys.stderr)
+        return 1
     print(f"embeddings current: {meta.get('n_chunks')} chunks, "
           f"{meta.get('backend')}/{meta.get('model')} dim {meta.get('dim')}")
     return 0
+
+
+def provenance_mismatches(cfg, meta: dict) -> list[str]:
+    """How the artifact differs from what corpus.yml names. Empty when the corpus names no
+    backend and no model (it has asked for nothing to be checked), and for any field the
+    artifact does not record (an index from before the field existed).
+
+    Chunking is not nameable; it is compared with the chunking THIS toolkit would build
+    with, because the serve side re-chunks documents with the same code to page a hit
+    (`FileBackend`), and an index chunked differently addresses other text."""
+    want_backend = getattr(cfg, "semantic_backend", None)
+    want_model = getattr(cfg, "semantic_model", None)
+    if not (want_backend or want_model):
+        return []
+    out = []
+    if want_backend and meta.get("backend") not in (None, want_backend):
+        out.append(f"backend is {meta['backend']!r} but corpus.yml names {want_backend!r}")
+    if want_model and meta.get("model") not in (None, want_model):
+        out.append(f"model is {meta['model']!r} but corpus.yml names {want_model!r}")
+    for key, now in (("chunk_chars", CHUNK_CHARS), ("chunk_overlap", OVERLAP)):
+        if meta.get(key) not in (None, now):
+            out.append(f"{key} (chunking) is {meta[key]!r} but this toolkit uses {now!r}")
+    return out
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", default="_meta/corpus.yml")
-    ap.add_argument("--backend", default="auto",
+    ap.add_argument("--backend", default=None,
+                    help="default: plugins.semantic_backend in corpus.yml, else auto",
                     choices=["auto", "hashing", "model2vec", "sentence-transformers"])
-    ap.add_argument("--model")
+    ap.add_argument("--model", help="default: plugins.semantic_model in corpus.yml")
     ap.add_argument("--dim", type=int, default=384, help="hashing backend only")
     ap.add_argument("--limit", type=int)
     ap.add_argument("--check", action="store_true")

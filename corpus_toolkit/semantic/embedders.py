@@ -21,6 +21,38 @@ import urllib.request
 DEFAULT_M2V = "minishlab/potion-retrieval-32M"     # static, CPU-fast
 DEFAULT_MODEL = "BAAI/bge-m3"                       # transformer, 1024-dim
 
+# The backends a corpus can NAME in corpus.yml (`plugins.semantic_backend`). `auto` is a
+# build-time convenience that reads the build host's GPU, so it is deliberately not one.
+NAMEABLE_BACKENDS = ("hashing", "model2vec", "sentence-transformers")
+
+
+def revision_from_path(path) -> str | None:
+    """The commit a hub-cache model directory is at, or None when that is not knowable.
+
+    The Hugging Face cache keeps a model at `.../models--org--name/snapshots/<commit>`; the
+    directory name IS the revision. A local directory a model was loaded from has no such
+    component and no revision we can state, so it is None -- recorded as null in meta.json,
+    never guessed.
+    """
+    if not path:
+        return None
+    parts = str(path).replace("\\", "/").rstrip("/").split("/")
+    if len(parts) >= 2 and parts[-2] == "snapshots" and parts[-1]:
+        return parts[-1]
+    return None
+
+
+def hub_revision(model: str | None) -> str | None:
+    """The revision of `model` as the local hub cache holds it, or None. Offline, never
+    raises: a missing huggingface_hub, an uncached model and a local path all give None."""
+    if not model:
+        return None
+    try:
+        from huggingface_hub import snapshot_download
+        return revision_from_path(snapshot_download(model, local_files_only=True))
+    except Exception:                                          # noqa: BLE001
+        return None
+
 
 class HashingEmbedder:
     """Deterministic stdlib+numpy fallback. Hashes 3-5-char n-grams into `dim` buckets
@@ -62,6 +94,7 @@ class Model2VecEmbedder:
         from model2vec import StaticModel
         self.model = model or DEFAULT_M2V
         self._m = StaticModel.from_pretrained(self.model)
+        self.revision = hub_revision(self.model)
         self.dim = int(self._m.encode(["probe"]).shape[1])
         self._np = np
 
@@ -94,6 +127,9 @@ class SentenceTransformerEmbedder:
         self.model = model or DEFAULT_MODEL
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self._m = SentenceTransformer(self.model, device=self.device)
+        # After the load, not before: the lookup reads the local cache, which on a cold
+        # host (a fresh image or CI build) only holds the model once it has been fetched.
+        self.revision = hub_revision(self.model)
         if self.device == "cuda":
             self._m.half()
         get_dim = getattr(self._m, "get_embedding_dimension", None) or \

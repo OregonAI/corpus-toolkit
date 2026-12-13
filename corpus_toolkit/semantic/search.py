@@ -17,7 +17,7 @@ query surface is these methods, and only the first two are required:
     available() -> bool
     rank(query, want) -> [doc_id]
     rank_chunks(query, want) -> [{doc_id, ordinal, heading, preview, score}]
-    status() -> {available, reason, encoder_model, ...}     (for corpus_overview)
+    status() -> {available, reason, encoder_model, index?, ...}   (for corpus_overview)
     last_query_failed() -> bool    (this thread's last rank/rank_chunks could not run)
 
 Note what `corpus_toolkit.mcp.backends` does with them: `rank` is called with a POOL size
@@ -56,6 +56,16 @@ rather than failing -- but three things changed:
 
 Corpora that enable this should still assert `available()` in their healthcheck rather than
 trusting that a green container means semantic search is running.
+
+DOES THE INDEX MATCH THE CONTENT? (corpus-toolkit#257.) An index is built apart from the
+content it indexes, and nothing used to compare the two: documents added after the build were
+found by keyword only, with no signal. `make(config)` now starts a one-off check on a
+background thread, which recomputes the content fingerprint with the builder's own rules and
+compares it with the `fingerprint` in `meta.json`. `status()["index"]` is `checking` while it
+runs, then `current`, `stale` (both fingerprint prefixes) or `unknown` (with a reason, e.g. no
+`meta.json`, or none recorded). `stale` is a WARNING, logged once. It NEVER stops the index
+serving and never delays a request or startup: the thread is a daemon and no request waits on
+it. An artifact from before #257 has the same `fingerprint` and is judged on it.
 """
 from __future__ import annotations
 
@@ -348,7 +358,7 @@ class SemanticIndex:
     # Consecutive failed searches before a loaded encoder is dropped and re-probed.
     ENCODER_FAILURES_TO_DROP = 3
 
-    def __init__(self, directory):
+    def __init__(self, directory, content_fingerprint=None):
         self._dir = Path(directory)
         self._index = "unset"        # "unset" -> not tried; None -> unavailable; tuple -> loaded
         self._artifact = None        # (np, vecs, doc_ids, meta, rows) once that half loads
@@ -359,6 +369,70 @@ class SemanticIndex:
         self._warned = False
         self._lock = threading.Lock()
         self._tls = threading.local()
+        # Does the index match the content this server serves? (corpus-toolkit#257.) Only
+        # asked when the caller supplies `content_fingerprint`, a callable returning the
+        # content's fingerprint; `make(config)` does. Answered on a thread of its own so
+        # that neither startup nor a request waits for it: `checking` until it finishes.
+        self._content_fp = content_fingerprint
+        self._fresh: dict | None = None
+        self._fresh_done = threading.Event()
+        if callable(content_fingerprint):
+            self._fresh = {"state": "checking"}
+            threading.Thread(target=self._check_freshness, name="semantic-freshness",
+                             daemon=True).start()
+
+    def _check_freshness(self) -> None:
+        """Compare the artifact's recorded content fingerprint with the content's, once.
+
+        Never raises, never stops the index serving: `stale` is a WARNING in the log and a
+        field in `status()`, because a stale index is better than none (owner decision
+        pending in #256: warn, not fail). It reads `meta.json` itself rather than waiting
+        for the artifact to load, so the answer exists before the first search.
+
+        The `unknown` reasons name the stage, not the path or the message, as `status()`
+        does everywhere: they are served to unauthenticated callers."""
+        try:
+            try:
+                meta = json.loads((self._dir / "meta.json").read_text())
+            except FileNotFoundError:
+                self._set_fresh("unknown", reason="the artifact has no meta.json")
+                return
+            except (OSError, ValueError) as e:
+                self._set_fresh("unknown", reason=f"meta.json unreadable ({type(e).__name__})")
+                return
+            built = meta.get("fingerprint") if isinstance(meta, dict) else None
+            if not isinstance(built, str) or not built:
+                self._set_fresh("unknown", reason="meta.json records no content fingerprint")
+                return
+            try:
+                now = self._content_fp()
+            except NoContentFiles:
+                self._set_fresh("unknown", reason="no content files found to compare against")
+                return
+            except Exception as e:                              # noqa: BLE001
+                self._set_fresh("unknown", reason="content fingerprint could not be computed "
+                                                  f"({type(e).__name__})")
+                log.info("semantic freshness check (%s) could not run: %s: %s",
+                         self._dir, type(e).__name__, e)
+                return
+            if now == built:
+                self._set_fresh("current")
+                return
+            self._set_fresh("stale", content_fingerprint=now[:12], index_fingerprint=built[:12])
+            log.warning("semantic index is STALE (%s): it was built from content %s but this "
+                        "server serves content %s -- still serving it; documents added or "
+                        "changed since are found by keyword search only until it is rebuilt",
+                        self._dir, built[:12], now[:12])
+        finally:
+            self._fresh_done.set()
+
+    def _set_fresh(self, state: str, **detail) -> None:
+        self._fresh = {"state": state, **detail}
+
+    def wait_for_freshness(self, timeout: float | None = None) -> bool:
+        """Block until the freshness check has finished (True), or `timeout` passes (False).
+        For tests and for a build or deploy script; nothing on the serving path calls it."""
+        return self._fresh_done.wait(timeout)
 
     def _due(self) -> bool:
         return self._index == "unset" or (
@@ -479,7 +553,19 @@ class SemanticIndex:
         the next (no countdown), so the response stays comparable across calls.
 
         Before the first search `available` is False with reason "not loaded yet"; the
-        first search loads, and the next overview reports what happened."""
+        first search loads, and the next overview reports what happened.
+
+        `index` (only when a content probe was supplied, as `make(config)` does) says whether
+        the index matches the content served: `{"state": "checking"}` while the one-off check
+        runs, then `current`, `stale` (with `content_fingerprint` and `index_fingerprint`, 12
+        characters each) or `unknown` (with a `reason`). It changes once, when the check
+        finishes. It is independent of `available`: a stale index is still served."""
+        out = self._load_status()
+        if self._fresh is not None:
+            out["index"] = dict(self._fresh)
+        return out
+
+    def _load_status(self) -> dict:
         idx = self._index
         if isinstance(idx, tuple):
             embedder, meta = idx[3], idx[4]
@@ -560,9 +646,30 @@ class SemanticIndex:
         return (vecs @ q) if vecs.dtype == np.float32 else (vecs.astype(np.float32) @ q)
 
 
+class NoContentFiles(Exception):
+    """The content fingerprint was asked of a corpus whose content roots hold no documents."""
+
+
 def make(config) -> SemanticIndex:
-    """The seam `CorpusFramework` prefers: one index per CORPUS, path from its config."""
-    return SemanticIndex(artifact_dir(config))
+    """The seam `CorpusFramework` prefers: one index per CORPUS, path from its config.
+
+    It also starts the freshness check (corpus-toolkit#257) on a background thread: the
+    content fingerprint is computed from the corpus's own files by the builder's rules.
+
+    Every call starts that thread, short-lived scripts (benches, smoke checks) included; it
+    is a daemon, so it never holds a process open, but on a very large corpus it burns CPU
+    for about a minute and a half. Such scripts should build `SemanticIndex(directory)`
+    directly, which asks no freshness question."""
+    from ..repo import content_files
+    from .build import content_fingerprint
+
+    def fingerprint():
+        # Nothing to hash is not a stale index: say `unknown`, not a mismatch.
+        if next(iter(content_files(config)), None) is None:
+            raise NoContentFiles()
+        return content_fingerprint(config)
+
+    return SemanticIndex(artifact_dir(config), content_fingerprint=fingerprint)
 
 
 # --------------------------------------------------------- module-level compatibility

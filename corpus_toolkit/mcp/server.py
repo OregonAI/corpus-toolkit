@@ -405,6 +405,8 @@ def build_server(config):
         def llms_txt() -> str:
             return llms_txt_path.read_text()
 
+    # Kept so `main()` can hand the health route the live semantic status (#257).
+    mcp.corpus_framework = fw
     return mcp
 
 
@@ -531,7 +533,10 @@ def main():
         # THE PROBE ENDPOINT (corpus-toolkit#228): the compose healthcheck chain's rules,
         # answered in-process. Added AFTER the mount check so that check still sees only
         # what the SDK built, and BEFORE the CORS wrap so it is a route on the app served.
-        healthz = health.mount(app, config, args.path)
+        healthz = health.mount(
+            app, config, args.path,
+            semantic_status=getattr(getattr(mcp, "corpus_framework", None),
+                                    "_semantic_status", None))
         served = app
         if args.allowed_origin:
             served = sdk.with_cors(app, args.allowed_origin)
