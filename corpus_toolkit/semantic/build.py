@@ -46,9 +46,11 @@ revision` names the commit the model must be at: a build whose loaded model is a
 or at one it cannot name, writes nothing, and `--check` fails an index that does not record it.
 `--model-path DIR` loads the weights from a directory (what `corpus-fetch-semantic-model` fills
 and verified against its manifest); the index still records the model's real id and revision.
-A clean whole-corpus build in a git checkout also records `content_state` and `content_listing`
-(`content_record`), so a server serving that same checkout trusts `fingerprint` instead of
-re-hashing 84,000 documents at every start. The fingerprint itself is unchanged.
+A whole-corpus build in a git checkout that is clean, or dirty only by unstaged deletions of
+tracked non-content files (an image built from a `.dockerignore`d context), also records
+`content_state` and `content_listing` (`content_record`), so a server serving that same tree
+trusts `fingerprint` instead of re-hashing 84,000 documents at every start. The fingerprint
+itself is unchanged.
 
 Row -> doc_id is POSITIONAL: row i is line i of chunks.jsonl. The only integrity check is a
 length comparison at load, so the two files must be written together or not at all.
@@ -63,10 +65,11 @@ import re
 import subprocess
 import sys
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from .. import config as config_mod
-from ..repo import content_files, extract_fulltext, parse_frontmatter, repo_state
+from ..repo import (NON_CONTENT_NAMES, content_files, extract_fulltext, parse_frontmatter,
+                    repo_state)
 from .embedders import make_embedder
 
 CHUNK_CHARS = 3200      # ~800 tokens
@@ -195,7 +198,35 @@ def content_fingerprint(cfg) -> str:
     return corpus_fingerprint(list(content_files(cfg)), _body_headings(cfg))
 
 
-_CLEAN_STATUS = hashlib.sha256(b"").hexdigest()[:16]     # repo_state's digest of an empty status
+def _is_content_path(cfg, rel: str) -> bool:
+    """Would `content_files` yield (or have yielded) this root-relative path? The same
+    rule, applied to a path that may no longer exist, and conservative: the corpus's own
+    config counts too, because its headings decide what gets hashed."""
+    pure = PurePosixPath(rel)
+    try:
+        if (cfg.root / rel).resolve() == Path(cfg.config_path).resolve():
+            return True
+    except OSError:
+        return True
+    if not pure.name.endswith(".md") or pure.name.startswith("_") or pure.name in NON_CONTENT_NAMES:
+        return False
+    for d in cfg.content_dirs:
+        d = PurePosixPath(d.replace("\\", "/"))
+        if d.parts in ((), (".",)) or pure.parts[:len(d.parts)] == d.parts:
+            return True
+    return False
+
+
+def _dirty_only_by_missing_non_content(cfg, status_z: str) -> bool:
+    """True when every entry of `git status --porcelain -z` is an unstaged deletion of a
+    tracked file that is not content. That is the whole shape of a docker build context whose
+    .dockerignore drops tracked snapshots and CI files; anything else (a modification, an
+    untracked or staged path, a rename, a deleted content file) is a difference in content or
+    in how the tree got here, and is not vouched for."""
+    for entry in (e for e in status_z.split("\0") if e):
+        if not entry.startswith(" D ") or _is_content_path(cfg, entry[3:]):
+            return False
+    return True
 
 
 def content_record(cfg) -> dict | None:
@@ -206,11 +237,19 @@ def content_record(cfg) -> dict | None:
     full-text cache uses (`ensure_index` keys on `repo_state`: HEAD plus the digest of `git
     status`):
 
-      content_state    `repo_state(root)`, taken only when `git status --porcelain` listed
-                       nothing. A dirty tree is refused because the status names a modified
-                       path, not its bytes: a file edited again after the build would give
-                       the same state. Clean at build and equal at serve means the tracked
-                       tree is HEAD's, byte for byte.
+      content_state    `repo_state(root)`, taken only when `git status` lists nothing or
+                       lists nothing but unstaged deletions of tracked files that are not
+                       content. A clean tree is HEAD's bytes. A tree missing tracked
+                       NON-content files (what a .dockerignore makes of every real corpus
+                       image) holds HEAD's bytes in every content file too: a modified
+                       content file would be listed as modified, an added one as untracked,
+                       a deleted one as deleted, and the first two refuse the record here.
+                       The state digests the status, so at serve time the same deletions
+                       give the same state and ANY other dirty set (one more or one fewer
+                       entry, a content file touched) gives another, which hashes instead.
+                       Any other dirty entry is refused: the status names a modified path,
+                       not its bytes, so a file edited again after the build would look the
+                       same.
       content_listing  digest of every content file's path and size, for what git does not
                        list: a file the corpus's .gitignore hides. Size, not mtime: an
                        ignored file edited to the same size goes unseen (documented), and an
@@ -218,20 +257,21 @@ def content_record(cfg) -> dict | None:
 
     The server trusts the recorded fingerprint only when BOTH equal what it sees now; any
     difference, or a record that was never written, sends it back to hashing. An image never
-    differs (the build stage and the served tree are one checkout); a dev checkout whose files
-    changed does. Never raises: no git, no commit, a git that errors (it answers with the empty
-    HEAD), a dirty tree all give None, because a record that cannot be checked is a claim.
+    differs (the build stage and the served tree are copies of one context); a dev checkout
+    whose files changed does. Never raises: no git, no commit, a git that errors (it answers
+    with the empty HEAD), a dirty tree of any other shape all give None, because a record
+    that cannot be checked is a claim.
     """
     try:
         state = repo_state(cfg.root, ttl_seconds=0)
-        head, _, status = state.partition(":")
-        if not head or status != _CLEAN_STATUS:
+        head, _, _digest = state.partition(":")
+        if not head:
             return None
         # `repo_state` ignores git's exit codes: a `status` that failed (an unreadable index)
-        # prints nothing and so looks clean. Ask again and require success and silence.
-        st = subprocess.run(["git", "status", "--porcelain"], cwd=cfg.root,
+        # prints nothing and so looks clean. Ask again, parseably, and require success.
+        st = subprocess.run(["git", "status", "--porcelain", "-z"], cwd=cfg.root,
                             capture_output=True, text=True)
-        if st.returncode != 0 or st.stdout:
+        if st.returncode != 0 or not _dirty_only_by_missing_non_content(cfg, st.stdout):
             return None
         h = hashlib.sha256()
         for p in content_files(cfg):

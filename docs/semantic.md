@@ -107,12 +107,42 @@ index from before #257 carries the same fingerprint and is judged on it.
 `checking`. A build therefore records, in `meta.json`, which content it hashed: `content_state` (`repo_state`, the git HEAD plus a digest
 of `git status`, the same key the full-text cache `ensure_index` uses to decide its cache is valid) and `content_listing` (a digest of every
 content file's path and size). The server trusts the recorded `fingerprint` instead of hashing **only when both equal what it sees now**, and says
-so (`determined: "recorded"`). The record is written only from a **clean** git checkout (`git status --porcelain` empty, because it names a modified path
-and not its bytes: a file edited again would look the same), from a whole-corpus build (not `--limit`), when the content did not move during the build. Anything
-else (no git, a dirty tree, an index from before this field, a changed commit, a content file added that git ignores) gives `determined: "computed"` and the
-hash, so a dev checkout whose files changed recomputes and an image, whose served tree is the checkout it was built from, never does. The record never
-changes `fingerprint` and `--check` does not use it: it always hashes.
-The listing is path and size, not mtime (an mtime would not survive the copy between image stages), so a git-ignored content file edited to the same size goes unseen by the record; keep such files out of the tree or rebuild.
+so (`determined: "recorded"`). The record never changes `fingerprint` and `--check` does not use it: it always hashes.
+
+**Which trees are trusted and which are not.** `git status` names a modified path, not its bytes, so a tree is vouched for only
+when its status cannot hide a content change. The build writes the record from a whole-corpus build (not `--limit`), when the content did not move
+during the build, and only when `git status --porcelain -z` succeeds and is one of:
+
+* **empty** (a clean checkout): the tracked tree is HEAD's, byte for byte;
+* **nothing but unstaged deletions (` D`) of tracked files that are not content**, the shape of every real corpus image: its `.dockerignore` drops
+  thousands of tracked files (`_meta/snapshots`, `.github`; measured 4,715 and 3,688 in two corpora) so status is never empty there. "Content" is exactly what
+  the fingerprint reads: the files `content_files` yields (a `*.md` under a content root, not starting with `_`, not `CHANGELOG.md`) and, because its headings decide
+  what is hashed, `corpus.yml`. A content file that is modified would be listed as modified, an added one as untracked and a deleted one as a deleted *content* path, so
+  none of them can sit inside this shape without being seen.
+
+`content_state` is `repo_state`: HEAD plus a digest of that same status text, the key the full-text cache already uses. At serve the same deletions give
+the same digest, so the record applies; anything else is a different state and the server **hashes instead**:
+
+| tree at build | tree at serve | result |
+|---|---|---|
+| clean | the same commit, clean | `recorded` |
+| missing tracked non-content files | the same files missing (a second copy of the same context) | `recorded` |
+| clean or missing non-content files | a content file modified, deleted, or an untracked or ignored one added | `computed`; `stale` when the text differs |
+| missing non-content files | a different set missing (one restored, one more removed, any other untracked file) | `computed`; `current` if the text is the same |
+| any content file modified, deleted or untracked; a staged change; a rename; the deleted `corpus.yml` | any | nothing recorded, `computed` |
+| `git` missing, not a checkout, or `git status` failing | any | nothing recorded or nothing trusted, `computed` |
+| a `--limit` build | any | nothing recorded, `computed` |
+
+The documented limit stays: `content_listing` is a digest of every content file's path and size, not its bytes or mtime (an mtime would not survive the
+copy between image stages), so a **git-ignored** content file edited to the same size goes unseen by the record. Keep such files out of the tree or rebuild. A tracked file cannot do this: its edit is a ` M`
+entry and changes the state.
+
+**The two image stages must see the same status.** Both copy one context (`COPY . .`) and the final stage runs steps of its own, so any step that writes
+into the repo tree between the copy and the serve would change the status. In the recipe below none does: the fetch writes `/model`, pip writes under
+`site-packages`, the index goes to `/embeddings` (outside the tree), and `ensure_index` writes `_meta/.cache`, which the template's `.gitignore` lists. A corpus that does
+not ignore what a build step writes into the tree gets a different status at serve, which falls back to hashing (slower, never wrong). Measured on states-government-it's image
+(tracked deletions 4,715, toolkit built from this branch): `semantic_index` was `current`, `determined: "recorded"` about 1 s after the container started; with one word of one
+document changed it was `stale`, `determined: "computed"` after about 8.6 s (that corpus has 2,331 documents; the cost scales to about 90 s on the largest).
 Measured on that corpus (a host checkout, not a container start; index built to a scratch `--out` with the hashing backend, one thread, start to `current`): 89.7 s and 91.4 s without the record, 2.3 s and 2.5 s with it (what remains is `git status` over 84k files, the file listing and loading the config).
 
 ## Building the index in the image build (corpus-toolkit#256)

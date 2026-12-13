@@ -442,8 +442,8 @@ class SemanticIndex:
     def _recorded_content_matches(self, meta: dict) -> bool:
         """Is the fingerprint `meta.json` recorded provably the fingerprint of the content
         served now? True only when the builder recorded which content it hashed and the
-        server sees exactly that (`build.content_record`: a clean checkout at the same
-        commit, the same content files). Any doubt is False, which means hashing: this
+        server sees exactly that (`build.content_record`: a checkout at the same commit that is
+        clean or missing the same tracked non-content files, the same content files). Any doubt is False, which means hashing: this
         never raises and never turns a missing or different record into an answer."""
         if not callable(self._content_record):
             return False
@@ -457,7 +457,7 @@ class SemanticIndex:
         if not rec or not all(isinstance(v, str) and v for v in want.values()):
             log.info("semantic freshness: no usable content record (%s); hashing the content",
                      "the index records none" if not all(want.values()) else
-                     "this is not a clean git checkout")
+                     "this is not a git checkout that can be vouched for")
             return False
         if any(rec.get(k) != v for k, v in want.items()):
             log.info("semantic freshness: the content differs from the one the index "
