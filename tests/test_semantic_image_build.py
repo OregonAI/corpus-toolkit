@@ -350,3 +350,171 @@ def test_check_fails_a_pinned_corpus_whose_index_records_no_revision(
     name_pin(corpus)
     assert build_mod.check(str(corpus)) == 1
     assert "model_revision" in capsys.readouterr().err
+
+
+# ------------------------------------ 3b. loading the model from a directory, keeping its id
+
+import sys  # noqa: E402
+import types  # noqa: E402
+
+from corpus_toolkit.semantic import embedders  # noqa: E402
+
+MODEL_ID = "org/model"
+
+
+def fake_model2vec(monkeypatch, loaded):
+    """A `model2vec` module whose StaticModel records what it was asked to load."""
+    class StaticModel:
+        @classmethod
+        def from_pretrained(cls, ref, *a, **k):
+            loaded.append(ref)
+            return cls()
+
+        def encode(self, texts):
+            return np.ones((len(texts), 8), dtype=np.float32)
+
+    mod = types.ModuleType("model2vec")
+    mod.StaticModel = StaticModel
+    monkeypatch.setitem(sys.modules, "model2vec", mod)
+
+
+def model_dir(tmp_path, *, model=MODEL_ID, revision=REV):
+    d = tmp_path / "model"
+    d.mkdir()
+    (d / "model.safetensors").write_bytes(b"weights")
+    if revision is not None:
+        (d / embedders.MODEL_MARKER).write_text(json.dumps({"model": model,
+                                                            "revision": revision}))
+    return d
+
+
+def test_model2vec_loads_a_directory_and_still_reports_the_models_real_id(
+        tmp_path, monkeypatch):
+    loaded = []
+    fake_model2vec(monkeypatch, loaded)
+    d = model_dir(tmp_path)
+    e = embedders.make_embedder("model2vec", 384, MODEL_ID, path=str(d))
+    assert loaded == [str(d)], "the weights come from the directory, not the hub"
+    assert e.model == MODEL_ID, "the id recorded and reported is the model's, not a path"
+    assert e.revision == REV, "the revision is the one the fetch verified into that directory"
+
+
+def test_a_directory_fetched_for_another_model_gives_no_revision(tmp_path, monkeypatch):
+    fake_model2vec(monkeypatch, [])
+    d = model_dir(tmp_path, model="org/another")
+    assert embedders.make_embedder("model2vec", 384, MODEL_ID, path=str(d)).revision is None
+
+
+def test_a_directory_with_no_marker_gives_no_revision(tmp_path, monkeypatch):
+    fake_model2vec(monkeypatch, [])
+    d = model_dir(tmp_path, revision=None)
+    assert embedders.make_embedder("model2vec", 384, MODEL_ID, path=str(d)).revision is None
+
+
+def test_the_build_loads_the_model_from_a_directory_and_records_the_real_id_and_revision(
+        corpus, tmp_path, monkeypatch):
+    fake_model2vec(monkeypatch, loaded := [])
+    d = model_dir(tmp_path)
+    name_pin(corpus)
+    assert build_mod.build(str(corpus), model_path=str(d)) == 0
+    assert loaded == [str(d)]
+    meta = meta_of(corpus)
+    assert meta["model"] == MODEL_ID and meta["model_revision"] == REV
+    assert build_mod.check(str(corpus)) == 0
+
+
+def test_the_build_refuses_a_model_directory_that_does_not_exist(corpus, tmp_path, capsys):
+    name_pin(corpus)
+    assert build_mod.build(str(corpus), model_path=str(tmp_path / "nope")) == 1
+    assert "nope" in capsys.readouterr().err
+    assert not (corpus.parent / "embeddings").exists()
+
+
+def test_the_model_path_flag_reaches_the_build(corpus, tmp_path, monkeypatch):
+    fake_model2vec(monkeypatch, loaded := [])
+    d = model_dir(tmp_path)
+    name_pin(corpus)
+    monkeypatch.setattr("sys.argv", ["build", "--config", str(corpus), "--model-path", str(d)])
+    assert build_mod.main() == 0
+    assert loaded == [str(d)]
+
+
+def test_the_serve_side_loads_the_directory_for_a_model2vec_index_and_reports_the_id(
+        corpus, tmp_path, monkeypatch):
+    fake_model2vec(monkeypatch, loaded := [])
+    d = model_dir(tmp_path)
+    name_pin(corpus)
+    assert build_mod.build(str(corpus), model_path=str(d)) == 0
+    loaded.clear()
+    monkeypatch.setenv("CORPUS_SEMANTIC_MODEL_PATH", str(d))
+    ix = search_mod.SemanticIndex(corpus.parent / "embeddings")
+    assert ix.available()
+    assert loaded == [str(d)]
+    assert ix.status()["encoder_model"] == MODEL_ID
+
+
+def test_a_model_path_does_not_break_the_remote_encoders_model_check(
+        corpus, tmp_path, monkeypatch):
+    """CORPUS_SEMANTIC_MODEL_PATH is a location, never a model: with an encoder URL set the
+    artifact's model id is still what the encoder is checked against."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class H(BaseHTTPRequestHandler):
+        def _send(self, obj):
+            body = json.dumps(obj).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):  # noqa: N802
+            self._send({"model": MODEL_ID, "dim": 8})
+
+        def do_POST(self):  # noqa: N802
+            n = int(self.headers.get("Content-Length") or 0)
+            texts = json.loads(self.rfile.read(n))["texts"]
+            self._send({"vectors": [[1.0] * 8 for _ in texts]})
+
+        def log_message(self, *a):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        built(corpus)
+        meta = meta_of(corpus)
+        meta.update(backend="sentence-transformers", model=MODEL_ID, dim=8)
+        vecs = np.ones((meta["n_chunks"], 8), dtype=np.int8)
+        np.save(corpus.parent / "embeddings" / "vectors.i8.npy", vecs)
+        (corpus.parent / "embeddings" / "meta.json").write_text(json.dumps(meta))
+        monkeypatch.setenv("CORPUS_SEMANTIC_ENCODER_URL", f"http://127.0.0.1:{srv.server_port}")
+        monkeypatch.setenv("CORPUS_SEMANTIC_MODEL_PATH", str(model_dir(tmp_path)))
+        ix = search_mod.SemanticIndex(corpus.parent / "embeddings")
+        assert ix.available(), ix.status()
+        assert ix.status()["encoder_model"] == MODEL_ID
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_sentence_transformers_loads_a_directory_and_still_reports_the_models_real_id(
+        tmp_path, monkeypatch):
+    loaded = []
+
+    class FakeST:
+        def __init__(self, ref, device=None):
+            loaded.append(ref)
+
+        def get_embedding_dimension(self):
+            return 4
+
+    st = types.ModuleType("sentence_transformers")
+    st.SentenceTransformer = FakeST
+    torch = types.ModuleType("torch")
+    torch.cuda = types.SimpleNamespace(is_available=lambda: False)
+    monkeypatch.setitem(sys.modules, "sentence_transformers", st)
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    d = model_dir(tmp_path)
+    e = embedders.make_embedder("sentence-transformers", 384, MODEL_ID, path=str(d))
+    assert loaded == [str(d)] and e.model == MODEL_ID and e.revision == REV

@@ -293,13 +293,18 @@ def pinned_revision(cfg, backend, model) -> str | None:
 
 
 def build(config_path: str, backend=None, limit=None, dim=384, model=None,
-          out=None) -> int:
+          out=None, model_path=None) -> int:
     import numpy as np
     cfg, paths, emb_dir, body_headings = _paths_and_dir(config_path, out)
     if limit:
         paths = paths[:limit]
     backend, model = resolve_backend_and_model(cfg, backend, model)
-    emb = make_embedder(backend, dim, model)
+    if model_path and not Path(model_path).is_dir():
+        print(f"--model-path {model_path} is not a directory; nothing was built (it would "
+              f"otherwise load the model from the hub, which is what the path is for "
+              f"avoiding).", file=sys.stderr)
+        return 1
+    emb = make_embedder(backend, dim, model, model_path)
     pin = pinned_revision(cfg, backend, model)
     if pin and getattr(emb, "revision", None) != pin:
         got = getattr(emb, "revision", None)
@@ -438,6 +443,9 @@ def main() -> int:
                     help="default: plugins.semantic_backend in corpus.yml, else auto",
                     choices=["auto", "hashing", "model2vec", "sentence-transformers"])
     ap.add_argument("--model", help="default: plugins.semantic_model in corpus.yml")
+    ap.add_argument("--model-path", help="a directory holding the model's weights, such as one "
+                    "`corpus-fetch-semantic-model` filled: where to load them from, not which "
+                    "model (the id recorded in the index stays the model's)")
     ap.add_argument("--dim", type=int, default=384, help="hashing backend only")
     ap.add_argument("--limit", type=int)
     ap.add_argument("--check", action="store_true")
@@ -447,7 +455,7 @@ def main() -> int:
     a = ap.parse_args()
     if a.check:
         return check(a.config, a.out)
-    return build(a.config, a.backend, a.limit, a.dim, a.model, a.out)
+    return build(a.config, a.backend, a.limit, a.dim, a.model, a.out, a.model_path)
 
 
 if __name__ == "__main__":

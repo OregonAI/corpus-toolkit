@@ -266,11 +266,14 @@ def _connect_embedder(meta: dict):
     # A SUBSTITUTION OF LOCATION ONLY, never of model: query vectors must come from the
     # same model as the artifact or the scores are meaningless rather than merely
     # worse. The dim probe below is the backstop.
-    model_ref = meta.get("model")
+    #
+    # The path is handed over beside the model id and never in its place, so the encoder
+    # still records and reports the model's real id (a remote encoder, which loads nothing,
+    # is still checked against the artifact's id, not against a directory name).
     local = os.environ.get("CORPUS_SEMANTIC_MODEL_PATH")
-    if local and meta["backend"] == "sentence-transformers" and Path(local).is_dir():
-        model_ref = local
-    embedder = make_embedder(meta["backend"], meta["dim"], model_ref)
+    path = local if (local and meta["backend"] in ("sentence-transformers", "model2vec")
+                     and Path(local).is_dir()) else None
+    embedder = make_embedder(meta["backend"], meta["dim"], meta.get("model"), path)
 
     # A dim mismatch means the query encoder and the vectors disagree, which produces
     # confident nonsense rather than an error. Fail closed to keyword-only instead.

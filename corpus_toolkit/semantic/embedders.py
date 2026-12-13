@@ -17,6 +17,7 @@ import os
 import re
 import sys
 import urllib.request
+from pathlib import Path
 
 DEFAULT_M2V = "minishlab/potion-retrieval-32M"     # static, CPU-fast
 DEFAULT_MODEL = "BAAI/bge-m3"                       # transformer, 1024-dim
@@ -39,6 +40,27 @@ def revision_from_path(path) -> str | None:
     parts = str(path).replace("\\", "/").rstrip("/").split("/")
     if len(parts) >= 2 and parts[-2] == "snapshots" and parts[-1]:
         return parts[-1]
+    return None
+
+
+# Written by `corpus-fetch-semantic-model` into a directory it has verified against its checksum
+# manifest: which model, at which commit, the directory holds. Read back by the embedders so a
+# model loaded from that directory still reports its real id and revision (a path is a
+# location, never an identity).
+MODEL_MARKER = "corpus-model.json"
+
+
+def revision_from_dir(path, model: str | None) -> str | None:
+    """The revision a fetched model directory was verified at, or None. Only when the marker
+    says the directory holds `model`; a directory fetched for another model, a missing or
+    unreadable marker, a value that is not a full commit hash are all None, never a guess."""
+    try:
+        got = json.loads((Path(path) / MODEL_MARKER).read_text(encoding="utf-8"))
+        rev = got.get("revision")
+        if got.get("model") == model and isinstance(rev, str) and re.fullmatch(r"[0-9a-f]{40}", rev):
+            return rev
+    except (OSError, ValueError, AttributeError):
+        pass
     return None
 
 
@@ -89,12 +111,15 @@ class Model2VecEmbedder:
     transformer, but it needs no GPU to build and little RAM to serve."""
     name = "model2vec"
 
-    def __init__(self, model=DEFAULT_M2V):
+    def __init__(self, model=DEFAULT_M2V, path=None):
         import numpy as np
         from model2vec import StaticModel
         self.model = model or DEFAULT_M2V
-        self._m = StaticModel.from_pretrained(self.model)
-        self.revision = hub_revision(self.model)
+        # `path` is where the weights are, `model` is what they are: a directory the weights
+        # were fetched into is a location only, and the id and revision stay the model's.
+        self._m = StaticModel.from_pretrained(str(path) if path else self.model)
+        self.revision = (revision_from_dir(path, self.model) if path
+                         else hub_revision(self.model))
         self.dim = int(self._m.encode(["probe"]).shape[1])
         self._np = np
 
@@ -121,15 +146,16 @@ class SentenceTransformerEmbedder:
     """
     name = "sentence-transformers"
 
-    def __init__(self, model=DEFAULT_MODEL):
+    def __init__(self, model=DEFAULT_MODEL, path=None):
         import torch
         from sentence_transformers import SentenceTransformer
         self.model = model or DEFAULT_MODEL
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        self._m = SentenceTransformer(self.model, device=self.device)
+        self._m = SentenceTransformer(str(path) if path else self.model, device=self.device)
         # After the load, not before: the lookup reads the local cache, which on a cold
         # host (a fresh image or CI build) only holds the model once it has been fetched.
-        self.revision = hub_revision(self.model)
+        self.revision = (revision_from_dir(path, self.model) if path
+                         else hub_revision(self.model))
         if self.device == "cuda":
             self._m.half()
         get_dim = getattr(self._m, "get_embedding_dimension", None) or \
@@ -210,13 +236,15 @@ def _probe_timeout() -> float:
     return v if v > 0 else 5.0
 
 
-def make_embedder(backend, dim, model=None):
+def make_embedder(backend, dim, model=None, path=None):
     """Build the embedder for a backend. `model` is honoured so the serve side
-    reconstructs the SAME model the artifact was built with."""
+    reconstructs the SAME model the artifact was built with. `path` is a directory holding
+    that model's weights (a location only, never a different model); the hashing backend and
+    a remote encoder have no weights to load and ignore it."""
     if backend == "hashing":
         return HashingEmbedder(dim=dim, model=model or "hashing-ngram-v1")
     if backend == "model2vec":
-        return Model2VecEmbedder(model)
+        return Model2VecEmbedder(model, path)
     if backend == "sentence-transformers":
         # A shared encoder replaces the in-process model when one is configured. The
         # artifact still says `sentence-transformers`, because the BACKEND is unchanged --
@@ -224,7 +252,7 @@ def make_embedder(backend, dim, model=None):
         url = os.environ.get("CORPUS_SEMANTIC_ENCODER_URL")
         if url:
             return RemoteEmbedder(url, model, probe_timeout=_probe_timeout())
-        return SentenceTransformerEmbedder(model)
+        return SentenceTransformerEmbedder(model, path)
     # auto: prefer the transformer when a GPU is available, else the static model.
     #
     # PIN THE BACKEND FOR PRODUCTION BUILDS. This auto-selection reads the BUILD host's
@@ -236,7 +264,8 @@ def make_embedder(backend, dim, model=None):
         gpu = torch.cuda.is_available()
     except ImportError:
         gpu = False
-    ctors = [lambda: SentenceTransformerEmbedder(model), lambda: Model2VecEmbedder(model)]
+    ctors = [lambda: SentenceTransformerEmbedder(model, path),
+             lambda: Model2VecEmbedder(model, path)]
     if not gpu:
         ctors.reverse()
     for ctor in ctors:
