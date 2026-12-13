@@ -36,7 +36,7 @@ Three files in `_meta/embeddings/`, written together or not at all:
 |---|---|
 | `vectors.i8.npy` | int8 `[n_chunks, dim]`, each row L2-normalized × 127 |
 | `chunks.jsonl` | one object per **row**, in row order: `{doc_id, heading, ordinal, preview}` |
-| `meta.json` | `{backend, model, model_revision, dim, granularity, n_chunks, fingerprint, chunk_chars, chunk_overlap, …}` |
+| `meta.json` | `{backend, model, model_revision, dim, granularity, n_chunks, fingerprint, content_state?, content_listing?, chunk_chars, chunk_overlap, …}` |
 
 **Row → doc_id is positional**: row *i* is line *i* of `chunks.jsonl`. The only integrity
 check is a length comparison at load, so a partially-written pair is not detectable.
@@ -57,6 +57,8 @@ on every start.
 |---|---|
 | reader (`semantic.search`) | `CORPUS_EMBEDDINGS_DIR`, `CORPUS_SEMANTIC_DIR` (older), `<root>/_meta/embeddings` |
 | builder (`corpus-build-semantic-index`, `--check`) | `--out`, `<root>/_meta/embeddings` (reads neither variable) |
+| model weights, serve side | `CORPUS_SEMANTIC_MODEL_PATH` (a directory) for the `model2vec` and `sentence-transformers` backends, else the hub cache |
+| model weights, build side | `--model-path` (a directory; reads no variable), else the hub cache |
 
 Use absolute paths. A relative `CORPUS_EMBEDDINGS_DIR` resolves against the corpus root
 (against the cwd from the module-level shims, which have no config); a relative
@@ -75,14 +77,16 @@ A corpus can name its backend and model, so the build is not a matter of remembe
 plugins:
   semantic_backend: "model2vec"                     # hashing | model2vec | sentence-transformers (not auto)
   semantic_model: "minishlab/potion-retrieval-32M"
+  semantic_model_revision: "6fc8051fab2a1e0ee76689cf08c853792ac285e7"   # optional: the model's commit
 ```
 
 Precedence is `--backend` / `--model`, then these keys, then the defaults (`auto`, each backend's own model). A model named
-in `corpus.yml` is not handed to a different backend named by `--backend`.
+in `corpus.yml` is not handed to a different backend named by `--backend`, and the revision belongs to the model it was named with (a
+build that replaces the model by flag prints a note and does not apply it).
 
 `corpus-build-semantic-index --check` exits 1 and says which when the content differs, or, for a corpus that names a
-backend or a model, when the artifact's backend or model differs from it, or its chunking from this toolkit's. A corpus that
-names neither is checked on content alone.
+backend or a model, when the artifact's backend or model differs from it, or its chunking from this toolkit's, and, for a corpus that names `semantic_model_revision`, when the artifact does not record
+that revision (an index that records none cannot be shown to be built from it). A corpus that names neither is checked on content alone.
 
 **At start the server asks the same question of the content it serves.** `make(config)` starts a one-off check on a
 background thread: it recomputes the content fingerprint and compares it with `meta.json`. The result is
@@ -91,18 +95,24 @@ background thread: it recomputes the content fingerprint and compares it with `m
 | `index.state` | meaning |
 |---|---|
 | `checking` | the check has not finished; nothing waits for it |
-| `current` | the index was built from the content being served |
-| `stale` | it was not; `content_fingerprint` and `index_fingerprint` (12 characters each) say how it differs. One WARNING is logged |
+| `current` | the index was built from the content being served; `determined` says `recorded` or `computed` (below) |
+| `stale` | it was not; `content_fingerprint` and `index_fingerprint` (12 characters each) say how it differs, and `determined` is `computed`. One WARNING is logged |
 | `unknown` | it could not be determined; `reason` says why (no `meta.json`, no fingerprint recorded, the content could not be read) |
 
 A stale index is still served, and `/healthz` still passes (warn, not fail: the owner's decision is pending in #256). An
 index from before #257 carries the same fingerprint and is judged on it.
 
-**What it costs.** The check hashes every document's embeddable text, once per process start. Measured on the largest corpus
-(executive-regulatory-frameworks, 83,975 documents, a warm desktop, two runs): listing the files 0.5 s, `corpus_fingerprint` 88.0 s and 87.6 s, single-threaded. It runs on a thread
-that shares the interpreter with request handling, so it takes a share of one core for that long after every start, and
-`index` reads `checking` for that long. If that is too much to run at every start, record the content fingerprint when the image
-is built and compare that instead (a constant-time read at start); that is not built here.
+**What it costs, and how an image avoids it.** Hashing every document's embeddable text takes, on the largest corpus
+(executive-regulatory-frameworks, 83,975 documents, a warm desktop), about 88 s of one thread after every start, during which `index` reads
+`checking`. A build therefore records, in `meta.json`, which content it hashed: `content_state` (`repo_state`, the git HEAD plus a digest
+of `git status`, the same key the full-text cache `ensure_index` uses to decide its cache is valid) and `content_listing` (a digest of every
+content file's path and size). The server trusts the recorded `fingerprint` instead of hashing **only when both equal what it sees now**, and says
+so (`determined: "recorded"`). The record is written only from a **clean** git checkout (`git status --porcelain` empty, because it names a modified path
+and not its bytes: a file edited again would look the same), from a whole-corpus build (not `--limit`), when the content did not move during the build. Anything
+else (no git, a dirty tree, an index from before this field, a changed commit, a content file added that git ignores) gives `determined: "computed"` and the
+hash, so a dev checkout whose files changed recomputes and an image, whose served tree is the checkout it was built from, never does. The record never
+changes `fingerprint` and `--check` does not use it: it always hashes.
+MEASURED_PLACEHOLDER
 
 ## Building the index in the image build (corpus-toolkit#256)
 
@@ -166,7 +176,7 @@ and `pip install -r` it; either way the stage-1 install must name the tag the co
 
 **What must not reach the final image.** Take exactly one thing from stage 1, `/embeddings`:
 
-* `/model`, the fetched weights (129 MB): never `COPY --from=embeddings /model` and never `COPY --from=embeddings /repo`. Queries are encoded by
+* `/model`, the fetched weights (about 131 MB): never `COPY --from=embeddings /model` and never `COPY --from=embeddings /repo`. Queries are encoded by
   the shared encoder (`CORPUS_SEMANTIC_ENCODER_URL`, below), not in the corpus process.
 * `model2vec` and its dependencies, which stage 1's `pip install` brought: the final image installs `requirements.txt`
   (`[mcp,semantic]`, numpy only) and never `semantic-build`. A test pins that serving imports no `model2vec`.

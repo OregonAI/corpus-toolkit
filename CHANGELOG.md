@@ -24,8 +24,52 @@ At start the server checks, on a background thread, whether the index matches th
 semantic.index` is `{"state": "checking"}`, then `current`, `stale` (with `content_fingerprint` and `index_fingerprint`, 12
 characters each) or `unknown` (with a `reason`). `stale` is logged once as a WARNING. It never stops the index serving and no
 request or startup waits for it. `GET <path>/healthz` reports the same under `semantic_index` and does not fail on `stale`
-(warn or fail is an owner decision pending in #256). The check recomputes `corpus_fingerprint` over the whole corpus: see
+(warn or fail is an owner decision pending in #256). Unless the build recorded the content it hashed (below), the check recomputes `corpus_fingerprint` over the whole corpus: see
 `docs/semantic.md` for what that costs on the largest one.
+
+### Added — everything a corpus image build needs to build and trust its own embeddings index (corpus-toolkit#256, second piece after #257)
+
+**A server that can prove its index is current no longer hashes the content at start.** `corpus_fingerprint` over the largest
+corpus (83,975 documents) takes about 88 s of one thread after every start (measured again: FRESH_BEFORE s). The build now
+records, beside the unchanged `fingerprint`, `content_state` (`repo_state`: git HEAD plus a digest of `git status`, the key the full-text
+cache `ensure_index` already uses) and `content_listing` (a digest of every content file's path and size) in `meta.json`. The start-up check trusts the
+recorded fingerprint only when both equal what the server sees now; otherwise it hashes exactly as before. The record is written only from a **clean** git
+checkout, a whole-corpus (not `--limit`) build, and content that did not move during the build, because `git status` names a modified path, not its bytes.
+So an image (the checkout it was built from) is judged from the record and a dev checkout whose files changed recomputes. `corpus_overview().semantic.index`
+gains `determined`: `recorded` or `computed` on `current` and `stale` (the `index` block is itself unreleased since #257, so no released shape changes).
+Measured on that corpus with an index built to a scratch `--out` (hashing backend), start to `current`: FRESH_BEFORE s before, FRESH_AFTER s after.
+An index without the two fields loads and is judged as before; `--check` still always hashes.
+
+**`plugins.semantic_model_revision`** in `_meta/corpus.yml`: the commit (40 lowercase hex characters; a branch or tag is refused at load; needs `semantic_model`)
+the index must be built with. When named, `corpus-build-semantic-index` writes nothing if the model it loaded is at another revision or at one it cannot name, and
+`--check` reports `model_revision` like the other provenance fields, failing an index that records none. A `--model` / `--backend` flag that replaces what corpus.yml
+names also replaces the pin, with a note. New: `CorpusConfig.semantic_model_revision`.
+
+**`corpus-fetch-semantic-model`** (new console script, `corpus_toolkit.semantic.fetch_model:main`): fetches a model2vec model at a named revision into a
+directory and verifies every file against a checksum manifest kept in the corpus repo (`_meta/semantic-model.manifest.json`: model, commit, and each
+file's sha256 and size). A pinned run asks for each file by commit, takes the file list from the manifest and fails on a file it does not list or
+that does not match. `--write-manifest` (explicit, never the default, never overwrites) creates the manifest from what the hub serves, resolving a branch to its
+commit and checking large files against the sha256 the hub states; `--include` limits it to the files a loader reads (the repository carries a second copy of the weights as ONNX). Standard
+library for the transfer, with the toolkit's fetching rules: the crawler identity, no credentials, paced requests, `Retry-After` and the backoff schedule,
+resume from a `.part` file, one refetch of a corrupt file, a 401/403 or bot challenge recorded as a refusal and never retried. It leaves `corpus-model.json` in the directory (`embedders.MODEL_MARKER`),
+which the embedders read the verified revision from.
+
+**Loading a model from a directory without losing its identity.** `corpus-build-semantic-index --model-path DIR` and `CORPUS_SEMANTIC_MODEL_PATH` (now also for the
+`model2vec` backend, as it already was for `sentence-transformers`) load the weights from a directory while the index records, and the server reports, the
+model's real id and revision. `make_embedder(..., path=None, serving=False)`, `Model2VecEmbedder(model, path)`, `SentenceTransformerEmbedder(model, path)`. **Fixed on the way:**
+the path used to be passed as the model, so a `sentence-transformers` index served from a directory reported the path as `encoder_model`, and with
+`CORPUS_SEMANTIC_ENCODER_URL` also set the remote encoder's model-id check compared the artifact's id with the path and refused it.
+
+**A static-model index is served through the shared encoder when one is configured.** With `CORPUS_SEMANTIC_ENCODER_URL` set, a `model2vec` artifact now encodes queries at that encoder when it
+serves exactly the artifact's model, so the serving image needs neither the weights nor `model2vec` (before, only `sentence-transformers` artifacts could use it and
+a `model2vec` one always loaded in-process). An encoder serving another model leaves the in-process load as before; an unreachable one is a retried outage. A build never encodes remotely for this backend.
+
+**`corpus-toolkit[semantic-build]`**: `numpy` and `model2vec==0.8.2` (exactly the version tested), for an image's build stage. The `semantic` extra the template installs is unchanged
+(`numpy`), and a test pins that serving, building and fetching never import `model2vec` at import time.
+
+**The recipe** (`docs/semantic.md`, "Building the index in the image build") gives the Dockerfile lines for the fetch, the build and the content record, and what must not reach the final
+image; a test checks every command in it against its own parser, the stage layout, and runs the two commands end to end. An index built with `--out` and served through
+`CORPUS_EMBEDDINGS_DIR` is proven, by a test, to report the same freshness and provenance as one in `_meta/embeddings`.
 
 ## v1.40.2 — 2026-12-11
 

@@ -41,6 +41,15 @@ was built with another backend or model, or with other chunking than this toolki
 artifact from before these fields existed has no revision and is judged on what it does
 carry; one with no `fingerprint` at all is a failure, as before.
 
+PINNING THE MODEL AND SAVING THE START-UP HASH (corpus-toolkit#256). `plugins.semantic_model_
+revision` names the commit the model must be at: a build whose loaded model is at another one,
+or at one it cannot name, writes nothing, and `--check` fails an index that does not record it.
+`--model-path DIR` loads the weights from a directory (what `corpus-fetch-semantic-model` fills
+and verified against its manifest); the index still records the model's real id and revision.
+A clean whole-corpus build in a git checkout also records `content_state` and `content_listing`
+(`content_record`), so a server serving that same checkout trusts `fingerprint` instead of
+re-hashing 84,000 documents at every start. The fingerprint itself is unchanged.
+
 Row -> doc_id is POSITIONAL: row i is line i of chunks.jsonl. The only integrity check is a
 length comparison at load, so the two files must be written together or not at all.
 """
