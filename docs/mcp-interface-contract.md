@@ -50,6 +50,14 @@ Full-corpus search. Returns a ranked **list** of hits with `id`, `title`,
 `mode` is `hybrid` (default: BM25 + semantic fused by RRF), `keyword`
 (BM25 only) or `semantic`; hybrid/semantic degrade to keyword when the
 corpus configures no `semantic_search_module`. `limit` is capped at 40.
+- **The keyword leg answers questions, not only keyword strings.** Documents holding EVERY word of
+  the query come first, in bm25 order, exactly as before. If they do not fill `limit`, documents holding
+  every word that is not a common English function word (`what`, `the`, `for`, `is` ... ; not `may`,
+  `shall`, `not`, `no`, `any`, `all`) follow, then documents holding SOME of those words, ranked by
+  bm25. A hit that does not hold all of them carries `terms_matched` and `terms_total` (counts of the
+  non-stop query words); a hit with no such keys holds every word. A query of only stop words searches
+  them. The keys appear only on partial hits, so a query whose all-words result fills the limit returns
+  exactly the shape it always did. Additive; the contract stays v1.
 - **A stub is never a hit** (corpus-toolkit#213, ADR-0017): a document with
   `content_mode: stub` holds no text, so it is excluded from both rankers and from
   `compare`. It is reached through `get_document` and `resolve_citation`, and counted by

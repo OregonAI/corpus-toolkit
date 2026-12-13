@@ -527,6 +527,30 @@ review the manifest diff, commit both. Otherwise the next cron reports the whole
 drift, which is the failure the key exists to prevent. ERF's own `src/repo_lib.py` patterns
 are the ones to move here — the two hashers can disagree about the same bytes until they do.
 
+### Unreleased — `search_corpus` answers plain-language questions: the keyword leg extends past "every word"
+
+**Nothing to do: no rebuild, no config key, no tool-schema change, and contract v1 stays.** It is
+additive in shape, and it changes what a short list means.
+
+What changes for a corpus. The keyword leg used to require every word of the query, so a question
+returned `[]` and a hybrid search was effectively the semantic leg alone. Now, when the documents
+holding every word do not fill `limit`, the list is extended: first with documents holding every
+word that is not a common English function word, then with documents holding some of them, ranked
+by bm25. A partial hit carries two new integer keys, `terms_matched` and `terms_total`; a hit
+holding every word has neither key, so a search whose every-word result fills the limit is
+byte-identical to before.
+
+What to check in a corpus. A test or evaluation that treated "search returned fewer than N hits" or
+"returned nothing" as the signal that a term is absent from the corpus is now wrong: it returns the
+closest partial matches, and says so per hit. A test that asserts an exact id list for a multi-word
+query will gain trailing partial hits (test with `terms_matched` absent to keep the old meaning).
+A keyword-leg baseline recorded against the old behaviour will improve; refresh it as that
+corpus's own process says (for ERF-shaped eval scripts, `--write-baseline`).
+
+Words that stay in the query: `may`, `shall`, `must`, `not`, `no`, `any`, `all`, `only`, `other`,
+`such`, `except`, `unless` -- they are meaningful in legal text. A query of only stop words
+searches them.
+
 ### Unreleased — a `plugins.issuing_body_profiles` file that cannot be read fails your CI (corpus-toolkit#150)
 
 **REQUIRED action only if your curated overlay is already broken; nothing to do otherwise.**
