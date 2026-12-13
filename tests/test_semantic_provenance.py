@@ -256,7 +256,7 @@ def settled(ix):
 
 def test_a_current_index_reports_current(corpus):
     built(corpus)
-    assert settled(index_for(corpus)) == {"state": "current"}
+    assert settled(index_for(corpus)) == {"state": "current", "determined": "computed"}
 
 
 def test_one_changed_document_makes_it_stale_with_both_fingerprint_prefixes(corpus):
@@ -293,7 +293,7 @@ def test_an_old_shape_meta_loads_serves_and_is_current(corpus):
     del meta["model_revision"]
     write_meta(corpus, meta)
     ix = index_for(corpus)
-    assert settled(ix) == {"state": "current"}
+    assert settled(ix) == {"state": "current", "determined": "computed"}
     assert ix.rank("statute", 5), "an old-shape artifact must still serve"
 
 
@@ -306,7 +306,7 @@ def test_state_is_checking_until_the_fingerprint_is_known(tmp_path):
                                   meta_of(cfg)["fingerprint"])
     assert ix.status()["index"] == {"state": "checking"}
     release.set()
-    assert settled(ix) == {"state": "current"}
+    assert settled(ix) == {"state": "current", "determined": "computed"}
 
 
 def test_a_probe_that_raises_is_unknown_and_never_breaks_status(tmp_path):
@@ -339,7 +339,7 @@ def test_corpus_overview_reports_the_state(corpus):
     built(corpus)
     fw = CorpusFramework(config_mod.load(corpus))
     assert fw._semantic.wait_for_freshness(10)
-    assert fw.corpus_overview()["semantic"]["index"] == {"state": "current"}
+    assert fw.corpus_overview()["semantic"]["index"] == {"state": "current", "determined": "computed"}
     (corpus.parent.parent / "docs" / "b.md").write_text(DOC_B.replace("Second", "Changed"))
     fw2 = CorpusFramework(config_mod.load(corpus))
     assert fw2._semantic.wait_for_freshness(10)
@@ -386,7 +386,7 @@ def test_the_server_hands_its_live_index_state_to_healthz(corpus):
     mcp = build_server(config_mod.load(corpus))
     fw = mcp.corpus_framework
     assert fw._semantic.wait_for_freshness(10)
-    assert fw._semantic_status()["index"] == {"state": "current"}
+    assert fw._semantic_status()["index"] == {"state": "current", "determined": "computed"}
 
 
 def test_sentence_transformers_records_the_revision_after_the_model_loads(monkeypatch):

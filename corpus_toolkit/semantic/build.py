@@ -56,7 +56,7 @@ import time
 from pathlib import Path
 
 from .. import config as config_mod
-from ..repo import content_files, extract_fulltext, parse_frontmatter
+from ..repo import content_files, extract_fulltext, parse_frontmatter, repo_state
 from .embedders import make_embedder
 
 CHUNK_CHARS = 3200      # ~800 tokens
@@ -185,6 +185,47 @@ def content_fingerprint(cfg) -> str:
     return corpus_fingerprint(list(content_files(cfg)), _body_headings(cfg))
 
 
+_CLEAN_STATUS = hashlib.sha256(b"").hexdigest()[:16]     # repo_state's digest of an empty status
+
+
+def content_record(cfg) -> dict | None:
+    """What a build writes into `meta.json` so a server can skip re-hashing the content
+    (corpus-toolkit#256), or None when nothing can be vouched for.
+
+    The record is two strings and is tied to the same notion of "this content" that the
+    full-text cache uses (`ensure_index` keys on `repo_state`: HEAD plus the digest of `git
+    status`):
+
+      content_state    `repo_state(root)`, taken only when `git status --porcelain` listed
+                       nothing. A dirty tree is refused because the status names a modified
+                       path, not its bytes: a file edited again after the build would give
+                       the same state. Clean at build and equal at serve means the tracked
+                       tree is HEAD's, byte for byte.
+      content_listing  digest of every content file's path and size, for what git does not
+                       list: a file the corpus's .gitignore hides.
+
+    The server trusts the recorded fingerprint only when BOTH equal what it sees now; any
+    difference, or a record that was never written, sends it back to hashing. An image never
+    differs (the build stage and the served tree are one checkout); a dev checkout whose files
+    changed does. Never raises: no git, no commit, a git that errors (it answers with the empty
+    HEAD), a dirty tree all give None, because a record that cannot be checked is a claim.
+    """
+    try:
+        state = repo_state(cfg.root, ttl_seconds=0)
+        head, _, status = state.partition(":")
+        if not head or status != _CLEAN_STATUS:
+            return None
+        h = hashlib.sha256()
+        for p in content_files(cfg):
+            h.update(p.relative_to(cfg.root).as_posix().encode())
+            h.update(b"\0")
+            h.update(str(p.stat().st_size).encode())
+            h.update(b"\n")
+        return {"content_state": state, "content_listing": h.hexdigest()}
+    except Exception:                                          # noqa: BLE001
+        return None
+
+
 def _paths_and_dir(config_path: str, out: str | None = None):
     """(config, content paths, artifact dir, body headings).
 
@@ -242,6 +283,10 @@ def build(config_path: str, backend=None, limit=None, dim=384, model=None,
         paths = paths[:limit]
     backend, model = resolve_backend_and_model(cfg, backend, model)
     emb = make_embedder(backend, dim, model)
+    # What the server may later trust instead of re-hashing the content. Taken before and
+    # after the encoding: content that moved during the build is not vouched for. A --limit
+    # build hashes a subset, which the server's whole-content hash would not equal.
+    record_before = None if limit else content_record(cfg)
 
     ids, headings, ordinals, texts, previews = [], [], [], [], []
     for doc_id, heading, ordinal, title, chunk in iter_chunks(paths, body_headings):
@@ -271,6 +316,9 @@ def build(config_path: str, backend=None, limit=None, dim=384, model=None,
             print(f"  {done}/{n} ({done*100//n}%) · {rate:.1f} chunks/s · "
                   f"ETA {(n - done) / max(rate, 1e-6) / 60:.0f} min", flush=True)
 
+    # After the encoding and BEFORE anything is written: an artifact directory inside the
+    # tree that git does not ignore would make the tree dirty from here on.
+    record = record_before if record_before and content_record(cfg) == record_before else None
     emb_dir.mkdir(parents=True, exist_ok=True)
     np.save(emb_dir / "vectors.i8.npy", out)
     with (emb_dir / "chunks.jsonl").open("w", encoding="utf-8") as f:
@@ -288,6 +336,7 @@ def build(config_path: str, backend=None, limit=None, dim=384, model=None,
         "n_chunks": n,
         "n_documents": len(set(ids)),
         "fingerprint": corpus_fingerprint(paths, body_headings),
+        **(record or {}),
         "chunk_chars": CHUNK_CHARS,
         "chunk_overlap": OVERLAP,
         "note": ("one int8 vector per CHUNK (title-prefixed, paragraph-chunked with "
