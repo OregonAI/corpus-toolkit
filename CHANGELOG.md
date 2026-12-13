@@ -4,6 +4,20 @@ Release notes for `corpus-toolkit`, the shared platform every OregonAI corpus pi
 
 ## Unreleased
 
+### Added — `coverage` also reports the stubs a corpus keeps only in its seed list (corpus-toolkit#252)
+
+A corpus whose rule is "a stub has no document file" keeps its stubs as `stub: true` entries in its seed list, and
+`coverage` counted only stub document files, so it said `stubs: 0, stub_share: 0.0` for a jurisdiction whose seed list is
+a third stubbed. `stubs` and `stub_share` keep their meaning. New fields report the seed list: per jurisdiction `seed:
+{entries, stubs, stub_share}` (entries that are not `watch_only`, and those among them with `stub: true`), `seed_only` for a
+jurisdiction with seed entries and no document, `totals.seed_entries` / `totals.seed_stubs`, and `seed_list: {measured,
+source | reason}`. A corpus with no seed manifest, a file that does not parse or a layout the toolkit does not read gets
+`seed_list.measured: false` with the reason and no `seed` fields at all, never a zero. The two measures are never added
+together, and no breakdown by `stub_reason` is made: it is free text. The seed files are parsed once and cached on their
+size and mtime. Additive; contract v1. Measured on `states-career-technical-education` (51 seed files): `coverage` for
+Oregon, Washington, Wisconsin and Minnesota reports 1/85, 3/50, 42/123 and 8/81 seed stubs, equal to a direct count of
+the seed files.
+
 ### Added — an embeddings index records what it was built from, the server says whether it matches the content, and corpus.yml names the model (corpus-toolkit#257, step 1 of #256)
 
 `meta.json` gains `model_revision`: the Hugging Face commit the model was loaded at, when the backend can know it (the

@@ -656,9 +656,12 @@ versus "not in the corpus". A stub is an instrument known to exist whose text is
 (`content_mode: stub`), so it is neither a document nor absent.
 
     {jurisdictions: {<jurisdiction>: {documents, stubs, total, stub_share, in_corpus,
-                                      tags: {<tag>: {documents, stubs}}}},
-     unspecified?: {documents, stubs, total, stub_share, tags},
-     totals: {documents, stubs, total},
+                                      tags: {<tag>: {documents, stubs}},
+                                      seed?: {entries, stubs, stub_share}}},
+     unspecified?: {documents, stubs, total, stub_share, tags, seed?},
+     seed_list: {measured, source?, reason?},
+     seed_only?: {<jurisdiction>: {entries, stubs, stub_share}},
+     totals: {documents, stubs, total, seed_entries?, seed_stubs?},
      corpus, archetype, authoritative_source, disclaimer, contract_version}
 
 `documents` counts every non-stub document and `stubs` the stubs; `stub_share` is
@@ -669,6 +672,42 @@ jurisdiction anywhere are reported under `unspecified`, never under an invented 
 Passing `jurisdiction` reports only that one, and one the corpus does not carry is an
 explicit zero entry with `in_corpus: false`. A backend with no `coverage()` is refused with
 `error` rather than answered with an empty table, which would read as "nothing is held".
+
+**`stubs` and `stub_share` count stub document files** (`content_mode: stub`) and nothing
+else. A corpus whose rule is "a stub has no document file" records its stubs only as
+`stub: true` entries in its seed list, so it reads `stubs: 0` there however much of the seed
+list is stubbed. The `seed` fields report that, separately and under names that say what they
+count (corpus-toolkit#252, additive):
+
+- `seed_list.measured` is `true` when the corpus's seed manifest (`source_manifest_path`, a
+  file or a directory of `*.yml` group files, each with a `sources:` list) was read, with
+  `source` its path relative to the corpus root. It is `false`, with a `reason`, when there is
+  no manifest on disk, a file does not parse, a group file has no `sources` list or an entry is
+  not a mapping. Then every `seed` field is **absent**, never `0`: a seed count of zero means
+  the seed list was read and holds none. One unreadable file makes the whole seed list
+  unmeasured rather than counting the files that happened to parse.
+- `seed.entries` is the seed entries for the jurisdiction that are **not** `watch_only`;
+  `seed.stubs` those with `stub: true`; `seed.stub_share` is `stubs / entries`, `null` when
+  there are none. A `watch_only` entry (an index page the drift run watches) is neither a
+  document nor a stub and is in no count, even if it also says `stub: true`.
+- An entry belongs to the jurisdiction in its own `jurisdiction` field, else its group
+  file's top-level `jurisdiction`, else the corpus's declared one (the fallback documents
+  use). The file name plays no part.
+- `seed_only` (all-jurisdictions call only) holds jurisdictions that have seed entries and
+  **no document at all**, which `jurisdictions` (built from documents) cannot carry. Often
+  the case that most needs reporting.
+- `totals.seed_entries` and `totals.seed_stubs` sum over what the call reports, present only
+  when the seed list was measured.
+- **Nothing adds the two measures.** `stubs` and `seed.stubs` are not summed in any field, because
+  an instrument kept both as a stub file and as a stub seed entry is one instrument counted
+  twice and the two cannot be matched reliably (seed ids and document ids are different
+  namespaces). A corpus with both reads each, and says which it counted.
+- `stub_reason` is free text in the corpora read, so **no reason breakdown is reported**. A category
+  inferred from prose would be a measurement nobody took.
+
+The seed files are parsed once and cached per server process; a file added, removed or edited
+on disk is seen on the next call (the cache is keyed on each file's size and mtime). The first
+`coverage` call on a 51-file seed list takes about 2 s; later calls under 0.1 s.
 
 **Optional, not core**, registered when the retrieval backend implements `coverage()` (the
 file backend does), on any archetype. The name is **reserved**. Additive, so the contract
