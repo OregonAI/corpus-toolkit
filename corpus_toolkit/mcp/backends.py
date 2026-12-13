@@ -112,6 +112,10 @@ _WORD = re.compile(r"[\w.\-]+")
 # the fts row beside it was already named -- the hazard these constants exist to remove,
 # applied to one of the two readers.
 KW_ID, KW_TITLE, KW_CITATION, KW_DOCTYPE, KW_ISSUER, KW_PATH, KW_BM25 = range(7)
+# Two more columns that only an `_fts_rows` tuple has: the FTS rowid (to count matched
+# terms), and None for a document that holds EVERY query word, or `(matched, total)` for
+# one reached by the fallback below. `total` counts the words that are not stop words.
+KW_ROWID, KW_MATCH = 7, 8
 # Index 6 of a `_doc_meta_row` tuple, which has no bm25 column -- these two share a
 # position and NOTHING ELSE. Named separately so a reader of the semantic branch cannot
 # mistake one row shape for the other.
@@ -120,6 +124,20 @@ META_JURISDICTION = 7
 # How many candidates the semantic ranker is asked for when a jurisdiction or tag filter
 # will thin them afterwards (corpus-toolkit#211).
 SEMANTIC_FILTER_POOL = 200
+
+# Words the question fallback does not search for (corpus-toolkit, plain-language queries).
+# FTS5 has no stop list, so a question's "what is the ... for a" was an AND term every
+# document had to hold. Only articles, prepositions, conjunctions, pronouns, auxiliary
+# verbs and wh-words are listed. The words that carry legal meaning -- may, shall, must,
+# not, no, any, all, except, unless, other, such, only, each -- are NOT: dropping "not"
+# turns "may not" into "may", and bm25's IDF already gives a word in most documents a
+# near-zero weight, so keeping them costs rows touched, not ranking. The list applies to
+# the fallback only; the exact (all words) query is built from every word, as it always was.
+_STOP_WORDS = frozenset(
+    "a an the and or of to in on at by for from with into about as is are was were be been "
+    "being am do does did has have had it its this that these those there their them they "
+    "he she we you i me my your our us what which who whom whose when where why how will "
+    "would can could if than then so but also".split())
 
 # Column offsets into the tuple _doc_row() returns -- a DIFFERENT and wider projection than
 # the one above, in a different order, and the only one `get()` reads. Twelve positional
@@ -671,12 +689,47 @@ class FileBackend:
             tags = [tags]
         return [t for t in (str(x).strip() for x in (tags or [])) if t]
 
+    @staticmethod
+    def _content_terms(terms: list[str]) -> list[str]:
+        """The words a question is ABOUT: lower-cased, de-duplicated, without stop words
+        and without tokens that hold no letter or digit. Never empty when `terms` is not:
+        a query made only of stop words keeps them."""
+        seen = dict.fromkeys(t.lower() for t in terms if re.search(r"\w", t))
+        kept = [t for t in seen if t not in _STOP_WORDS]
+        return kept or list(seen)
+
+    @staticmethod
+    def _quote(terms) -> str:
+        # Every term double-quoted, so FTS5 operators and punctuation in user text are
+        # inert. A double quote cannot occur: _WORD does not match one.
+        return " ".join(f'"{t}"' for t in terms)
+
     def _fts_rows(self, con, query, doc_type, issuing_body, limit, issuing_body_slug=None,
-                  jurisdiction=None, tags=None):
+                  jurisdiction=None, tags=None, want=None):
+        """Keyword candidates, best first, at most `limit` (capped at 40).
+
+        `want` is how many hits the CALLER will show (default `limit`). Under hybrid the
+        pool `limit` is larger than `want`; the partial tiers run only when the exact
+        tiers found fewer than `want`, so a pool never admits a partial hit that RRF could
+        lift past a document holding every word.
+
+        THREE TIERS, each run only if the one before left room under `want`:
+
+          1. every word of the query (the exact query this method always ran);
+          2. every non-stop word (when that differs from 1): a question whose stop words
+             are not all in the text;
+          3. ANY of the non-stop words, ranked by bm25 (the question fallback). A natural
+             question holds a dozen words and almost no document holds them all.
+
+        Earlier tiers keep their own bm25 order and always rank above later ones, so a
+        query whose exact result already fills the limit is returned as before, and a
+        citation or identifier still puts the documents holding all of it first.
+        """
         terms = self._terms(query)
         if not terms:
             return {}, []
-        match = " ".join(f'"{t}"' for t in terms)
+        cap = max(1, min(int(limit), 40))
+        need = max(1, min(int(want if want is not None else limit), cap))
         # d.* not f.*: reading a column off a contentless fts table returns NULL. Joining
         # on rowid for the same reason -- `f.id` is NULL too, so the old `d.id = f.id`
         # join would match zero rows and report an empty corpus.
@@ -684,27 +737,60 @@ class FileBackend:
         # tags are indexed so the row exists, but it holds no text: a hit on it would put
         # "this exists" in the slot an agent reads as "this says". It is reached through
         # get_document and resolve_citation, and counted by coverage.
-        sql = ("SELECT d.id, d.title, d.citation, d.doc_type, d.issuing_body, d.path, "
-               "bm25(fts) FROM fts f "
-               "JOIN docs d ON d.rowid = f.rowid WHERE fts MATCH ? "
-               f"AND d.content_mode != '{STUB_MODE}'")
-        sql_args = [match]
+        where = f"WHERE fts MATCH ? AND d.content_mode != '{STUB_MODE}'"
+        args = []
         if doc_type:
-            sql += " AND d.doc_type = ?"; sql_args.append(doc_type)
+            where += " AND d.doc_type = ?"; args.append(doc_type)
         if issuing_body:
-            sql += " AND d.issuing_body = ?"; sql_args.append(issuing_body)
+            where += " AND d.issuing_body = ?"; args.append(issuing_body)
         if issuing_body_slug:
-            sql += " AND d.issuing_body_slug = ?"; sql_args.append(issuing_body_slug)
+            where += " AND d.issuing_body_slug = ?"; args.append(issuing_body_slug)
         if jurisdiction:
-            sql += " AND d.jurisdiction = ?"; sql_args.append(jurisdiction)
+            where += " AND d.jurisdiction = ?"; args.append(jurisdiction)
         for tag in tags or ():
-            sql += " AND d.rowid IN (SELECT doc_rowid FROM doc_tags WHERE tag = ?)"
-            sql_args.append(tag)
-        sql += " ORDER BY bm25(fts) LIMIT ?"
-        sql_args.append(max(1, min(int(limit), 40)))
-        rows = {r[KW_ID]: r for r in con.execute(sql, sql_args).fetchall()}
-        order = sorted(rows, key=lambda i: rows[i][KW_BM25])
+            where += " AND d.rowid IN (SELECT doc_rowid FROM doc_tags WHERE tag = ?)"
+            args.append(tag)
+
+        def run(match, n):
+            sql = ("SELECT d.id, d.title, d.citation, d.doc_type, d.issuing_body, d.path, "
+                   "bm25(fts), d.rowid FROM fts f "
+                   f"JOIN docs d ON d.rowid = f.rowid {where} "
+                   "ORDER BY bm25(fts) LIMIT ?")
+            return con.execute(sql, [match, *args, n]).fetchall()
+
+        rows: dict = {}
+        order: list = []
+
+        def take(found, match_of):
+            for r in found:
+                if r[KW_ID] not in rows and len(order) < cap:
+                    rows[r[KW_ID]] = (*r, match_of(r))
+                    order.append(r[KW_ID])
+
+        take(run(self._quote(terms), cap), lambda r: None)
+        content = self._content_terms(terms)
+        if len(order) < need and content != [t.lower() for t in terms]:
+            take(run(self._quote(content), cap), lambda r: (len(content), len(content)))
+        if len(order) < need and len(content) > 1:
+            found = run(" OR ".join(self._quote([t]) for t in content), cap + len(order))
+            counts = self._matched_counts(con, content, [r[KW_ROWID] for r in found])
+            take(found, lambda r: (counts.get(r[KW_ROWID], 1), len(content)))
         return rows, order
+
+    @staticmethod
+    def _matched_counts(con, content, rowids) -> dict:
+        """How many of `content` each of these FTS rows holds: one probe per word,
+        restricted to the rows already chosen, so the cost is words x at most 80 rows."""
+        counts: dict = {}
+        if not rowids:
+            return counts
+        marks = ",".join("?" * len(rowids))
+        for t in content:
+            for (rid,) in con.execute(
+                    f"SELECT rowid FROM fts WHERE fts MATCH ? AND rowid IN ({marks})",
+                    [FileBackend._quote([t]), *rowids]):
+                counts[rid] = counts.get(rid, 0) + 1
+        return counts
 
     def _excerpt(self, rel_path: str, doc_type: str, terms: list[str]) -> str:
         """Build a search excerpt from the document on disk.
@@ -809,7 +895,7 @@ class FileBackend:
             total = con.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
             pool = max(pool, SEMANTIC_FILTER_POOL, total)
         rows, kw_order = self._fts_rows(con, query, doc_type, issuing_body, pool,
-                                        issuing_body_slug, jurisdiction, tags)
+                                        issuing_body_slug, jurisdiction, tags, want=n)
         sem_chunks: dict = {}
 
         if not use_sem:
@@ -858,14 +944,20 @@ class FileBackend:
                      else self._rrf([kw_order, sem_order])[:n])
 
         terms = self._terms(query)
+        content = self._content_terms(terms) if terms else []
         out = []
         for i in final:
             r = rows.get(i)
             if r:
+                m = r[KW_MATCH]
                 hit = {"id": r[KW_ID], "title": r[KW_TITLE], "citation": r[KW_CITATION],
                        "doc_type": r[KW_DOCTYPE], "issuing_body": r[KW_ISSUER],
                        "path": r[KW_PATH],
-                       "snippet": self._excerpt(r[KW_PATH], r[KW_DOCTYPE], terms)[:400]}
+                       "snippet": self._excerpt(r[KW_PATH], r[KW_DOCTYPE],
+                                                terms if m is None else content)[:400]}
+                if m and m[0] < m[1]:
+                    # A partial hit says so; a hit holding every word carries nothing new.
+                    hit["terms_matched"], hit["terms_total"] = m
                 if use_sem and i in sem_chunks:
                     c = sem_chunks[i]
                     hit["chunk"] = {"ordinal": c["ordinal"], "heading": c["heading"],

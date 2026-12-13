@@ -493,7 +493,7 @@ def test_corpus_overview_reports_semantic_and_follows_recovery(corpus, encoder, 
     assert calls == [], "corpus_overview loaded the artifact"
 
     # Keyword-only meanwhile: the semantic match has no keyword overlap, so it is absent.
-    hits = fw.backend.search("public records", mode="hybrid")
+    hits = fw.backend.search("zebra crossing", mode="hybrid")
     assert "ors-2.020" not in [h["id"] for h in hits]
     sem = overview_semantic()
     assert sem["available"] is False
@@ -504,10 +504,10 @@ def test_corpus_overview_reports_semantic_and_follows_recovery(corpus, encoder, 
         "the semantic block must not change between calls (parity tooling diffs it)"
 
     encoder.start()
-    hits = fw.backend.search("public records", mode="hybrid")
+    hits = fw.backend.search("zebra crossing", mode="hybrid")
     sem = overview_semantic()
     assert sem == {"available": True, "reason": None, "encoder_model": MODEL}
-    hits = fw.backend.search("public records", mode="hybrid")
+    hits = fw.backend.search("zebra crossing", mode="hybrid")
     assert [h["id"] for h in hits][:1] == ["ors-2.020"], \
         "the semantic-only match must come back once the encoder is up"
     assert "semantic match" in hits[0]["snippet"]
