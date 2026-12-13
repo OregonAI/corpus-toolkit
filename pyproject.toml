@@ -94,6 +94,9 @@ corpus-mcp-serve = "corpus_toolkit.mcp.server:main"
 # console script resolves, so ~730 LOC across two releases had no import check at all
 # (corpus-toolkit#41).
 corpus-build-semantic-index = "corpus_toolkit.semantic.build:main"
+# Fetches a model2vec model at a pinned revision and verifies it against a checksum manifest
+# kept in the corpus repo, so an image build needs no unpinned download (corpus-toolkit#256).
+corpus-fetch-semantic-model = "corpus_toolkit.semantic.fetch_model:main"
 # The corpora manifest (ADR-0008) and the matrices the release gate and propagate-pin
 # generate from it (ADR-0014).
 corpus-manifest = "corpus_toolkit.corpora:main"
