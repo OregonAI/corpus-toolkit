@@ -549,6 +549,12 @@ def test_an_extra_builds_with_the_static_backend_at_exactly_the_tested_versions(
         "exactly what was tested, as the comments on the other extras require"
 
 
+def test_the_static_backend_extra_keeps_out_the_tokenizers_release_model2vec_cannot_use():
+    """tokenizers 1.0.0 dropped `Tokenizer.get_vocab`, which model2vec 0.8.2 calls when it loads a model, and model2vec
+    itself sets no upper bound: without one here every image build that makes an index fails."""
+    assert "tokenizers<1" in _extras()["semantic-build"]
+
+
 def test_the_extra_the_template_installs_is_unchanged_and_needs_no_model2vec():
     """Serving, with queries encoded elsewhere, must not need the static backend."""
     assert _extras()["semantic"] == ["numpy"]

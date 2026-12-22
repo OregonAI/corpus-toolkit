@@ -77,7 +77,10 @@ semantic = ["numpy"]
 # decides how text is tokenized and pooled into a vector, so a different release can move every
 # vector while the model id and revision stay the same, and nothing downstream would say so. Raise
 # it only after an index built with the new one has been compared with one from this.
-semantic-build = ["numpy", "model2vec==0.8.2"]
+#
+# `tokenizers<1`: tokenizers 1.0.0 (2026-12-15) removed `Tokenizer.get_vocab`, which model2vec 0.8.2 calls when it loads a
+# model, and model2vec sets no upper bound of its own. Drop the bound only together with a model2vec that supports it.
+semantic-build = ["numpy", "model2vec==0.8.2", "tokenizers<1"]
 # THE EXCEL READER'S ONLY DEPENDENCY (`corpus_toolkit.xlsx_to_text`, corpus-toolkit#239).
 #
 # Exactly the version TESTED, per the rule above: 3.1.5, the one the reader was written against

@@ -158,7 +158,7 @@ drift from it and nothing is built by hand, uploaded or mounted. The pieces, eac
 | `_meta/semantic-model.manifest.json` | every file of the model, with its sha256 and size, kept in the corpus repo and reviewed like any pin |
 | `corpus-fetch-semantic-model` | fetches the model at the pinned commit into a directory and verifies every file against the manifest |
 | `corpus-build-semantic-index --model-path DIR` | loads the model from that directory; the index still records the model's real id and the revision the fetch verified |
-| `corpus-toolkit[semantic-build]` | numpy plus `model2vec==0.8.2`, for the build stage only |
+| `corpus-toolkit[semantic-build]` | numpy plus `model2vec==0.8.2` and `tokenizers<1` (model2vec 0.8.2 cannot load a model with 1.0.0), for the build stage only |
 | `content_state`, `content_listing` in `meta.json` | what the build hashed, so the server need not (below) |
 
 **Once, by a person**, to create the manifest (an explicit flag, never the default; it refuses to overwrite one):
