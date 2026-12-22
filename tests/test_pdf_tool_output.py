@@ -9,6 +9,10 @@ from pathlib import Path
 
 import pytest
 
+from pdf_needs import require_pdf_reader
+
+require_pdf_reader()
+
 from corpus_toolkit import pdf_pages
 from corpus_toolkit.pdf_to_text import pdf_to_text, tool_text
 

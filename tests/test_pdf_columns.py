@@ -12,6 +12,10 @@ import hashlib
 import re
 from pathlib import Path
 
+from pdf_needs import require_pdf_reader
+
+require_pdf_reader()
+
 from corpus_toolkit import pdf_pages
 from corpus_toolkit.pdf_ligatures import wide_glyph_uses
 from corpus_toolkit.pdf_pages import ColumnsRefusal, RunningFrame

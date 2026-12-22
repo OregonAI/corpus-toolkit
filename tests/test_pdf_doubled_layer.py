@@ -13,6 +13,10 @@ from pathlib import Path
 
 import pytest
 
+from pdf_needs import require_pdf_reader
+
+require_pdf_reader()
+
 from corpus_toolkit.pdf_to_text import pdf_to_text
 
 FIX = Path(__file__).resolve().parent / "fixtures" / "pdf"

@@ -10,6 +10,10 @@ import subprocess
 from collections import Counter
 from pathlib import Path
 
+from pdf_needs import require_pdf_reader
+
+require_pdf_reader()
+
 from corpus_toolkit.pdf_to_text import pdf_to_text
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "pdf"

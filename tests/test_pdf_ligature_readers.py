@@ -8,6 +8,10 @@ from pathlib import Path
 import pytest
 import yaml
 
+from pdf_needs import require_pdf_reader
+
+require_pdf_reader()
+
 from corpus_toolkit.pdf_ligatures import load_clearances, wide_glyph_uses
 from corpus_toolkit.pdf_to_text import pdf_to_text
 

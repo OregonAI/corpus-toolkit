@@ -13,6 +13,10 @@ from pathlib import Path
 import pytest
 import yaml
 
+from pdf_needs import require_pdf_reader
+
+require_pdf_reader()
+
 import pdfsynth as syn
 from corpus_toolkit import pdf_ligatures
 from corpus_toolkit.pdf_ligatures import check_ligature_glyphs, wide_glyph_uses
