@@ -25,6 +25,19 @@ LIGATURES = {"\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb03": "ffi",
               "\ufb04": "ffl", "\ufb05": "st", "\ufb06": "st"}
 
 
+class PdfReaderError(ValueError):
+    """A poppler the reader cannot use. A ValueError, as `DocxReaderError` is, so a caller that already refuses bad input with
+    ValueError keeps working. The reader's refusals of a PDF's content are plain ValueErrors."""
+
+
+def _poppler(cmd: list[str], input: bytes | None = None) -> subprocess.CompletedProcess:
+    """One run of a poppler tool, its output captured; a tool that fails raises `CalledProcessError`."""
+    try:
+        return subprocess.run(cmd, input=input, capture_output=True, check=True)
+    except FileNotFoundError:
+        raise PdfReaderError(f"{cmd[0]} is not installed: the PDF reader needs poppler-utils (`pdftotext`, `pdftohtml`)") from None
+
+
 def restore_ligature_holes(text: str, holes: dict[str, str] | None = None) -> str:
     """`text` with each word of `holes` (a word with U+FFFD in it, to the word it is) written as the word it is, then a
     refusal if any U+FFFD is left. A font with no Unicode mapping for a ligature glyph (`ti`, `ft`) makes pdftotext write the
@@ -68,8 +81,7 @@ def pdf_to_text(raw: bytes, no_text_pages=(), ligature_holes: dict[str, str] | N
     glyph its font reads as one letter (t f i l h) yet sets about two letters wide (the "tt" of "Commitee") is refused too, unless
     `ligature_glyphs` carries the caller's proof of that glyph or `ligature_clearances` holds a clearance recorded for these
     bytes, see `pdf_ligatures`; the proof only lets the PDF be read: the caller rewrites the words it proved."""
-    text = tool_text(subprocess.run(["pdftotext", "-layout", "-", "-"], input=raw, capture_output=True,
-                          check=True).stdout, "pdftotext")
+    text = tool_text(_poppler(["pdftotext", "-layout", "-", "-"], raw).stdout, "pdftotext")
     pages = text.split("\f")
     if len(pages) > 1 and not pages[-1].strip():
         pages.pop()

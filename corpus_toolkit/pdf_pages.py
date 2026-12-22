@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from corpus_toolkit.pdf_ligatures import check_ligature_glyphs
-from corpus_toolkit.pdf_to_text import LIGATURES, restore_ligature_holes, tool_text
+from corpus_toolkit.pdf_to_text import LIGATURES, _poppler, restore_ligature_holes, tool_text
 
 _EDGE = 1.0           # points added to each side of a band so that the whole line is inside it
 _TWIN_SLACK = 3.0     # points a visible element may stick out of the invisible element's box and still be its twin
@@ -75,8 +75,8 @@ def pdftohtml_xml(raw: bytes, zoom: float | None = None) -> str:
     with tempfile.TemporaryDirectory() as tmp:                 # pdftohtml cannot read standard input
         pdf = Path(tmp) / "plan.pdf"
         pdf.write_bytes(raw)
-        return tool_text(subprocess.run(["pdftohtml", "-xml", "-i", *(["-zoom", str(zoom)] if zoom else []), "-stdout", str(pdf)],
-                              capture_output=True, check=True).stdout, "pdftohtml")
+        return tool_text(_poppler(["pdftohtml", "-xml", "-i", *(["-zoom", str(zoom)] if zoom else []), "-stdout", str(pdf)]).stdout,
+                         "pdftohtml")
 
 
 def _xml_pages(raw: bytes) -> list[list[Element]]:
@@ -177,8 +177,8 @@ def _ghost_free_pages(raw: bytes, pages: list[str], refused: dict[int, ValueErro
     stripped = _strip_invisible_text(raw, set(refused))
     try:
         new_xml = _xml_pages(stripped)
-        new_layout = tool_text(subprocess.run(["pdftotext", "-layout", "-", "-"], input=stripped, capture_output=True,
-                                              check=True).stdout, "pdftotext").translate(str.maketrans(LIGATURES)).split("\f")
+        new_layout = tool_text(_poppler(["pdftotext", "-layout", "-", "-"], stripped).stdout,
+                               "pdftotext").translate(str.maketrans(LIGATURES)).split("\f")
         bbox_pages = _bbox_pages(raw)
     except subprocess.CalledProcessError as e:
         raise ValueError(f"poppler cannot read the PDF with its invisible text left out ({e}): make the entry a stub") from None
@@ -265,9 +265,8 @@ def _crop(raw: bytes, page: int, top: float, bottom: float, left: float, right: 
     """`pdftotext -layout` over one rectangle of one page, ligature glyphs written as their letters, no trailing space."""
     top_i, bottom_i = int(top), int(bottom) + (0 if bottom == int(bottom) else 1)
     left_i, right_i = int(left), int(right) + (0 if right == int(right) else 1)
-    text = tool_text(subprocess.run(["pdftotext", "-layout", "-f", str(page), "-l", str(page), "-x", str(left_i), "-y", str(top_i),
-                           "-W", str(right_i - left_i), "-H", str(bottom_i - top_i), "-", "-"], input=raw,
-                          capture_output=True, check=True).stdout, "pdftotext")
+    text = tool_text(_poppler(["pdftotext", "-layout", "-f", str(page), "-l", str(page), "-x", str(left_i), "-y", str(top_i),
+                           "-W", str(right_i - left_i), "-H", str(bottom_i - top_i), "-", "-"], raw).stdout, "pdftotext")
     text = text.translate(str.maketrans(LIGATURES)).replace("\f", "")
     return "\n".join(line.rstrip() for line in text.split("\n")).strip("\n")
 
@@ -282,8 +281,7 @@ class _Word(NamedTuple):
 
 def _bbox_pages(raw: bytes) -> list[tuple[float, list[_Word]]]:
     """(page width, words with their boxes in points, y down) of every page, from `pdftotext -bbox`."""
-    out = tool_text(subprocess.run(["pdftotext", "-bbox", "-", "-"], input=raw, capture_output=True,
-                         check=True).stdout, "pdftotext")
+    out = tool_text(_poppler(["pdftotext", "-bbox", "-", "-"], raw).stdout, "pdftotext")
     pages: list[tuple[float, list[_Word]]] = []
     for m in re.finditer(r'<page width="([\d.]+)"|<word xMin="([\d.]+)" yMin="([\d.]+)" xMax="([\d.]+)" yMax="([\d.]+)">(.*?)</word>', out):
         if m.group(1):
@@ -483,8 +481,8 @@ class ColumnsPage(NamedTuple):
 
 def _raw_strip(raw: bytes, page: int, top: int, bottom: int) -> str:
     """`pdftotext -raw` (the order the text is stored in) over a full-width strip of one page, ligature glyphs as letters."""
-    out = tool_text(subprocess.run(["pdftotext", "-raw", "-f", str(page), "-l", str(page), "-x", "0", "-y", str(top), "-W", "100000",
-                          "-H", str(bottom - top), "-", "-"], input=raw, capture_output=True, check=True).stdout, "pdftotext")
+    out = tool_text(_poppler(["pdftotext", "-raw", "-f", str(page), "-l", str(page), "-x", "0", "-y", str(top), "-W", "100000",
+                          "-H", str(bottom - top), "-", "-"], raw).stdout, "pdftotext")
     return re.sub(r"\s+", "", out.translate(str.maketrans(LIGATURES)))
 
 
@@ -538,9 +536,8 @@ def _read_columns_page(raw: bytes, n: int, width: float, words: list[_Word], ele
                            f"text is stored in ({len(stored)} characters): they first differ at character {at}, "
                            f"{geometry[at:at + 24]!r} against {stored[at:at + 24]!r}")
     runs = [_raw_strip(raw, n, 0, frame.header_bottom), stored, _raw_strip(raw, n, frame.footer_top, 100000)]
-    whole = re.sub(r"\s+", "", tool_text(subprocess.run(["pdftotext", "-raw", "-f", str(n), "-l", str(n), "-", "-"], input=raw,
-                                              capture_output=True, check=True).stdout, "pdftotext")
-                   .translate(str.maketrans(LIGATURES)))
+    whole = re.sub(r"\s+", "", tool_text(_poppler(["pdftotext", "-raw", "-f", str(n), "-l", str(n), "-", "-"], raw).stdout,
+                                        "pdftotext").translate(str.maketrans(LIGATURES)))
     if not any(whole == "".join(p) for p in itertools.permutations(runs)):
         return no("runs", "the header, the body band and the footer are not three whole runs of the stored text: a line of the "
                           "body is cut off by a frame edge, or the file stores them mixed")
@@ -577,8 +574,8 @@ def _read_running_columns(raw: bytes, frame: RunningFrame) -> tuple[ColumnsPage 
     try:
         xml_pages = _xml_pages(raw)
         bbox_pages = _bbox_pages(raw)
-        layout = tool_text(subprocess.run(["pdftotext", "-layout", "-", "-"], input=raw, capture_output=True,
-                                check=True).stdout, "pdftotext").translate(str.maketrans(LIGATURES)).split("\f")
+        layout = tool_text(_poppler(["pdftotext", "-layout", "-", "-"], raw).stdout,
+                           "pdftotext").translate(str.maketrans(LIGATURES)).split("\f")
     except subprocess.CalledProcessError as e:
         raise ValueError(f"poppler cannot read the PDF ({e}): its columns cannot be proven") from None
     if len(layout) > 1 and not layout[-1].strip():
