@@ -57,3 +57,17 @@ def test_no_pdf_reader_replaces_undecodable_bytes():
              for n, line in enumerate((TOOLKIT / name).read_text(encoding="utf-8").splitlines(), 1)
              if "decode(" in line and ('"replace"' in line or "errors=" in line)]
     assert found == []
+
+
+# Bytes poppler cannot open: an empty body, an error page saved as .pdf.
+UNREADABLE = (b"", b"not a pdf", b"<!DOCTYPE html><title>Not found</title>")
+
+
+@pytest.mark.parametrize("raw", UNREADABLE)
+@pytest.mark.parametrize("read", [pdf_to_text, pdf_pages.pdftohtml_xml], ids=["pdf_to_text", "pdftohtml_xml"])
+def test_bytes_poppler_cannot_open_are_a_value_error_and_still_a_called_process_error(read, raw):
+    """The contract is text or a ValueError. A caller written against the corpus's copies catches CalledProcessError, so it is
+    that too."""
+    with pytest.raises(ValueError) as refusal:
+        read(raw)
+    assert isinstance(refusal.value, subprocess.CalledProcessError)

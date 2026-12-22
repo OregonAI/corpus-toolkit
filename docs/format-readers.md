@@ -46,6 +46,10 @@ document would be editing the instrument. It raises `ValueError` for a page with
 single-letter glyph neither proven nor cleared, for a page whose repair is not certain, and for a text of fewer than
 `MIN_PDF_WORDS` (30) words.
 
+Bytes poppler cannot open (an empty body, an HTML error page saved as `.pdf`, a corrupt file) are a refusal too: any
+poppler run that fails raises an error that is both a `ValueError` and a `subprocess.CalledProcessError`, from
+`pdf_to_text`, `pdf_pages.pdftohtml_xml` and the rest.
+
 **Poppler output is decoded strictly** (`tool_text`): `pdftotext` and `pdftohtml` write U+FFFD themselves as valid
 UTF-8, which is kept for the refusal or the proven mapping; bytes that are not UTF-8 are refused, never turned into
 U+FFFD.

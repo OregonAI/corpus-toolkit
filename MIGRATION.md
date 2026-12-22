@@ -1767,6 +1767,9 @@ of states-career-technical-education's `src/pdf_pages.py`, `pdf_ligatures.py`, `
   that looked for the moved files under `src/` covers only what stays;
 - a missing poppler now raises `pdf_to_text.PdfReaderError` (a `ValueError`) instead of `FileNotFoundError`. It is not
   a fact about the PDF, so do not let it become a stub;
+- a poppler tool that cannot read the bytes now raises an error that is a `ValueError` as well as the
+  `subprocess.CalledProcessError` the copies raised, so a caller that catches either keeps working and one that catches
+  only `ValueError` stubs the source instead of stopping;
 - delete the copies and their tests. Each adoption PR re-derives every document and shows that no text changed.
 
 **The text does not change** for states-career-technical-education's snapshots (the measurement is in CHANGELOG.md). It

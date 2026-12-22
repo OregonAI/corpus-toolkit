@@ -18,6 +18,9 @@ keyed to a corpus came along: what a corpus knows about one of its files, ligatu
 **The text and the refusals are the same as the originals'**, measured over every held snapshot of
 states-career-technical-education: `pdf_to_text` over 607 distinct PDFs (860 files) gave 591 the same text and 16 the
 same refusal, 0 different; the HTML reader over 782 distinct pages (881 files) gave 782 the same, 0 different. No
+One exception type differs on purpose: bytes poppler cannot open (an empty body, an HTML error page saved as `.pdf`)
+raised only `subprocess.CalledProcessError` in the originals; the error is now a `ValueError` as well, as the contract
+says, and still a `CalledProcessError`. No
 existing function changes, and `content_hash`, verification and `html_to_text` call none of the new modules. See
 MIGRATION.md before adopting: the clearances are no longer read from a file by default.
 

@@ -30,10 +30,17 @@ class PdfReaderError(ValueError):
     ValueError keeps working. The reader's refusals of a PDF's content are plain ValueErrors."""
 
 
+class _PopplerFailed(subprocess.CalledProcessError, ValueError):
+    """A poppler tool that could not read the PDF (an empty body, an error page saved as .pdf, a corrupt file). A ValueError,
+    because that is what a reader refuses with, and still the CalledProcessError the corpus's copies raised."""
+
+
 def _poppler(cmd: list[str], input: bytes | None = None) -> subprocess.CompletedProcess:
-    """One run of a poppler tool, its output captured; a tool that fails raises `CalledProcessError`."""
+    """One run of a poppler tool, its output captured; a tool that fails raises `_PopplerFailed`."""
     try:
         return subprocess.run(cmd, input=input, capture_output=True, check=True)
+    except subprocess.CalledProcessError as e:
+        raise _PopplerFailed(e.returncode, e.cmd, e.output, e.stderr) from None
     except FileNotFoundError:
         raise PdfReaderError(f"{cmd[0]} is not installed: the PDF reader needs poppler-utils (`pdftotext`, `pdftohtml`)") from None
 
