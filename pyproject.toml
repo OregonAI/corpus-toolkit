@@ -88,6 +88,15 @@ semantic-build = ["numpy", "model2vec==0.8.2"]
 # requirements: only a corpus that reads workbooks adds `[xlsx]`, and the tests job installs it so
 # the reader's tests run in CI instead of skipping.
 xlsx = ["openpyxl==3.1.5"]
+# THE PDF READER'S ONLY PYTHON DEPENDENCY (`corpus_toolkit.pdf_to_text`, `pdf_pages`, `pdf_ligatures`, corpus-toolkit#267).
+#
+# Exactly the version TESTED, per the rule above: 7.2.0, the one the corpora pin and the one the reader was checked with over their
+# held PDFs. What the reader refuses and, for a page read without its invisible text, what it prints come from how pypdf reads
+# fonts and rewrites content streams, so a different release can change output that is public surface. Raise it only after the
+# suite and a held-PDF comparison have run against the version being admitted. The reader also needs poppler-utils
+# (`pdftotext`, `pdftohtml`), which pip cannot install. NOT in the template's requirements: only a corpus that reads PDFs through
+# these modules adds `[pdf]`, and the tests job installs it (and poppler-utils) so the reader's tests run in CI instead of skipping.
+pdf = ["pypdf==7.2.0"]
 
 
 [project.scripts]
