@@ -1,5 +1,6 @@
 """Seam: corpus_toolkit.html_reader, the HTML tree reader (`parse`, `parse_text`, `find`, `render`; corpus-toolkit#267,
-ADR-0020). The fixtures in tests/fixtures/html-reader/ are real bytes, see its README."""
+ADR-0020). The fixtures in tests/fixtures/html-reader/ are real bytes, see its README. Issue numbers below written without
+a repository (#97, #145) are states-career-technical-education's."""
 from pathlib import Path
 
 import pytest
