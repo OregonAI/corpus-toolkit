@@ -1,4 +1,4 @@
-"""Seam: corpus_toolkit.pdf_to_text.pdf_to_text over a PDF whose font has no Unicode mapping for a ligature (#103 review S3).
+"""Seam: corpus_toolkit.pdf_to_text.pdf_to_text over a PDF whose font has no Unicode mapping for a ligature (states-career-technical-education#103 review S3).
 
 `pdftotext` writes such a glyph as U+FFFD ("alloca�ons" for "allocations"). A text with that character is not the
 instrument's words, so the shared reader refuses it (the source becomes a stub) unless the caller supplies a mapping it has

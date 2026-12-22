@@ -13,6 +13,7 @@ lives here.
 | `docs/provenance-schema-v1.md` | The frontmatter metadata standard |
 | `docs/mcp-interface-contract.md` | The tool vocabulary every corpus MCP server implements |
 | `docs/replication-guide.md` | Stand up a new corpus in a day |
+| `docs/format-readers.md` | The shared PDF and HTML readers: what they read, what they refuse, what a caller passes |
 | `docs/semantic.md` | Optional vector search: the artifact, the plugin contract, and three sharp edges |
 | `CHANGELOG.md` | What each release changed, for a corpus deciding whether a bump is safe |
 | `corpus_toolkit/schemas/` | Machine-enforced JSON Schemas (inside the package, so an installed toolkit carries them) |

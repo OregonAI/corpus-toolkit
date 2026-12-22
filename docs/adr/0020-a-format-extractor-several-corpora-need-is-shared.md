@@ -1,6 +1,6 @@
 # ADR-0020 — A format extractor that several corpora need is shared; cleanup stays local
 
-**Status:** accepted · **Date:** 2026-11-19 · decided by the owner · amended 2026-12-05 (third extractor, moved early) · amends [ADR-0016](0016-ingest-primitives-are-shared-orchestration-is-local.md) (the "Local, in the corpus" list: "how to turn bytes into text")
+**Status:** accepted · **Date:** 2026-11-19 · decided by the owner · amended 2026-12-05 (third extractor, moved early) and 2026-12-22 (the PDF and HTML readers) · amends [ADR-0016](0016-ingest-primitives-are-shared-orchestration-is-local.md) (the "Local, in the corpus" list: "how to turn bytes into text")
 
 ## Context
 
@@ -68,3 +68,25 @@ second corpus, and the next reader waits for one unless the owner asks again.
   missing extra fails at import of the module, not at call time as pandoc does (openpyxl is a Python
   import), with a message naming the extra. The toolkit's CI installs the extra so
   the reader's tests run there; the template does not depend on it.
+
+## Amendment, 2026-12-22 — the PDF and HTML readers
+
+`states-adult-education` became the second corpus to need the readers `states-career-technical-education` wrote: it held
+byte copies, and a fix had to be carried by hand. The owner narrowed the move to format readers (corpus-toolkit#267).
+The extractors point 1 names are now also:
+
+- `corpus_toolkit.pdf_to_text.pdf_to_text()`, with `corpus_toolkit.pdf_pages` (page repairs, and the opt-in
+  `read_running_columns()`) and `corpus_toolkit.pdf_ligatures` (`check_ligature_glyphs()`);
+- `corpus_toolkit.html_reader` (`decode()`, `parse()`, `render()`): the tree reader. `html_to_text` stays as it is, for
+  verification and the drift hash.
+
+Points 2 to 4 apply unchanged. The contract, the refusals included, is in `docs/format-readers.md`: for these readers
+a change to which inputs are refused is a change of output (point 3). Data keyed to one corpus's documents (ligature
+clearances, proven mappings, restored snapshots) stays in the corpus and is passed in. A reader of one source rather
+than a format (the DOL WIOA portal, the Oregon ORS and OAR readers) stays local under point 2. `content_hash` and the
+Fetcher call none of them (point 4). Their external requirements are the `pdf` extra (`pypdf==7.2.0`), which fails at
+import as `xlsx` does, and poppler-utils, which fails at call time as pandoc does.
+
+states-career-technical-education and states-adult-education adopt after the release that ships them;
+states-government-it adopts last.
+

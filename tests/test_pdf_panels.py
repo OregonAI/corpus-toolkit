@@ -1,4 +1,4 @@
-"""Seam: corpus_toolkit.pdf_to_text.pdf_to_text over a page of two panels side by side (issue #103 item 2).
+"""Seam: corpus_toolkit.pdf_to_text.pdf_to_text over a page of two panels side by side (states-career-technical-education#103 item 2).
 
 The page is the held snapshot of South Carolina's "Nontraditional CTE Programs" list (sc-scde-perkins-v-nontraditional-programs,
 fetched 2026-12-04, one page): two lists of CIP-coded programs, for females on the left and for males on the right, each under

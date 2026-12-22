@@ -1,4 +1,4 @@
-"""Seam: corpus_toolkit.pdf_to_text.pdf_to_text over PDFs whose text layer is doubled by an invisible copy (issue #103 item 1).
+"""Seam: corpus_toolkit.pdf_to_text.pdf_to_text over PDFs whose text layer is doubled by an invisible copy (states-career-technical-education#103 item 1).
 
 Fixtures (in tests/fixtures/pdf/) are single pages cut with pdfseparate from two held Missouri snapshots,
 `mo-irc-guidance-previous` (pages 2 and 8) and `mo-irc-guidance-2026-27` (pages 2, 7 and 47), fetched 2026-12-04. Pages 2, 7 and 8
@@ -75,7 +75,7 @@ def _letters(text: str) -> list[str]:
 
 
 def test_invisible_copies_of_links_inside_table_cells_are_dropped_and_the_visible_table_is_read_as_printed():
-    """Issue #103 item 1, the partial copies. Page 8 of the previous system guidance has, besides the doubled banner, invisible
+    """The partial copies (states-career-technical-education#103 item 1). Page 8 of the previous system guidance has, besides the doubled banner, invisible
     text (opacity 0) laid over two e-mail addresses and the word "to" in table cells, so `pdftotext -layout` prints
     "NKitler@nccer.orgto / to". The copies are not whole lines, so they are not rewritten band by band: the page is read with
     the invisible text left out, which is the page's visible layer in the order `pdftotext -layout` gives it. The address is in
