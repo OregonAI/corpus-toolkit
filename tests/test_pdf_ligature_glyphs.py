@@ -269,6 +269,23 @@ def test_a_clearance_passed_in_is_validated_as_one_read_from_a_file_is(bad):
         check_ligature_glyphs(DC_RAW, clearances=clearance(**bad))
 
 
+# A font with a plain glyph only: nothing in this PDF needs a clearance.
+PLAIN_ONLY = one_page({"F1": CALIBRI}, "BT /F1 12 Tf " + syn.hexstr(3) + " Tj ET")
+
+
+def test_a_clearance_passed_in_is_validated_when_the_pdf_needs_none():
+    assert wide_glyph_uses(PLAIN_ONLY) == []
+    with pytest.raises(ValueError, match=r"clearance \(junk\) has no date"):
+        check_ligature_glyphs(PLAIN_ONLY, clearances=[{"name": "junk"}])
+
+
+@pytest.mark.parametrize("records", [{"clearances": [{"name": "x"}]}, ["x-synthetic-calibri-t"]],
+                         ids=["the file's mapping, not its list", "a list of names"])
+def test_a_clearance_that_is_not_a_record_is_a_value_error(records):
+    with pytest.raises(ValueError, match="a clearance is not a record"):
+        check_ligature_glyphs(PLAIN_ONLY, clearances=records)
+
+
 def test_the_dc_page_has_the_glyph_three_times():
     [g] = wide_glyph_uses(PAGE_48)
     assert (g.font, g.code, g.letter, g.pages) == (*DC_GLYPH, "t", {1: 3})

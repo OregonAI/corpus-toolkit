@@ -10,8 +10,8 @@ is about two letters wide and carries one. The rule, over the pages a reader rea
 
 means the text may be silently missing a ligature's second letter, and the reader REFUSES the PDF (the source becomes a stub)
 unless the caller supplies a PROVEN mapping for that glyph (`proven`: the font name and code with the number of uses on each
-page, which the caller proved from the PDF and which the PDF must still show exactly; the caller restores the words) or a
-the caller passes a CLEARANCE recorded for these exact bytes (`clearances`: named, dated, with the evidence that the wide glyphs
+page, which the caller proved from the PDF and which the PDF must still show exactly; the caller restores the words) or
+passes a CLEARANCE recorded for these exact bytes (`clearances`: named, dated, with the evidence that the wide glyphs
 were examined and decode to intact words, and how many glyphs and uses were examined). The records are the corpus's own (the
 corpora keep them in `_meta/ligature-clearances.yml`, which `load_clearances(path)` reads); validating one is done here, and the
 toolkit reads none unless it is handed over.
@@ -296,6 +296,9 @@ def _validated(records: list[dict], source: str) -> list[dict]:
     glyph set is a function of the bytes, so a count that no longer matches (a changed rule, a changed file) voids the
     record. `source` names where they came from in a refusal."""
     for rec in records:
+        if not isinstance(rec, dict):
+            raise ValueError(f"{source}: a clearance is not a record of named fields: {rec!r} (pass the list under "
+                             "`clearances:`, as `load_clearances` returns it)")
         for field in ("name", "date", "evidence", "pdf_sha256", "glyphs", "uses"):
             if not rec.get(field) or (isinstance(rec[field], str) and not rec[field].strip()):
                 raise ValueError(f"{source}: a clearance ({rec.get('name', '?')}) has no {field}")
@@ -329,7 +332,9 @@ def check_ligature_glyphs(raw: bytes, proven: dict[tuple[str, int], dict[int, in
     """ValueError (so the source becomes a stub) when the PDF draws a wide single-letter glyph that is neither proven by the
     caller (`proven[(font, code)] == {page: uses}`, exactly what the PDF shows) nor covered by a clearance recorded for
     these bytes (all the glyphs the rule finds that the caller did not prove, in count). `clearances` are the caller's records
-    (see `load_clearances`), validated here whenever a glyph needs one; None or none passed clears nothing."""
+    (see `load_clearances`), each validated here on every call, whether or not the PDF needs one; None or none passed clears
+    nothing."""
+    clearances = _validated(list(clearances or ()), "ligature clearances")
     proven = proven or {}
     open_ = []
     found = wide_glyph_uses(raw)
@@ -346,7 +351,7 @@ def check_ligature_glyphs(raw: bytes, proven: dict[tuple[str, int], dict[int, in
                                  "entry a stub until it is made again")
         else:
             open_.append(g)
-    if not open_ or _cleared(raw, open_, _validated(list(clearances or ()), "ligature clearances")):
+    if not open_ or _cleared(raw, open_, clearances):
         return
     g = open_[0]
     where = ", ".join(f"page {p} x{n}" for p, n in sorted(g.pages.items())[:6])

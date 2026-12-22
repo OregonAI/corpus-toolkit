@@ -33,7 +33,7 @@ The toolkit holds nothing keyed to one corpus's documents. What a corpus knows a
 | `frame` | `read_running_columns` | where the source's running header ends and its footer begins |
 
 A clearance record has `name`, `date` (ISO), `evidence`, `pdf_sha256`, `glyphs`, `uses` and optionally `snapshots`.
-The reader validates it (`ValueError` naming the field), whether it came from `pdf_ligatures.load_clearances(path)`
+The reader validates every record passed in, on every call (`ValueError` naming the field), whether it came from `pdf_ligatures.load_clearances(path)`
 (a YAML file with a `clearances:` list; a file that is not there holds none) or was built by the caller. Refusal
 messages name `_meta/ligature-clearances.yml`, where the corpora keep theirs.
 

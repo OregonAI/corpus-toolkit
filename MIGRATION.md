@@ -1761,7 +1761,7 @@ of states-career-technical-education's `src/pdf_pages.py`, `pdf_ligatures.py`, `
   "ligature-clearances.yml")` as `ligature_clearances=` to `pdf_to_text` and `read_running_columns`, and as
   `clearances=` to every direct `check_ligature_glyphs` call (`perkins_pdf.layout_pages`, Wisconsin's own reader).
   `load_clearances` now requires the path, and `CLEARANCES_PATH` is gone, so a test that patched it passes records
-  instead. Records passed in are validated as records read from the file are;
+  instead. Every record passed in is validated, on every call, as records read from the file are;
 - keep in the corpus: `RESTORED_SNAPSHOTS` and `restored_note`, the clearance file, the date patterns, `_squash`, the
   rest of `perkins_pdf.py` (`layout_pages` included), `dol_portal.py` and the state readers. A source-scanning test
   that looked for the moved files under `src/` covers only what stays;
