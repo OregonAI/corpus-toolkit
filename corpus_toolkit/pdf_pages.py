@@ -551,8 +551,9 @@ def _read_columns_page(raw: bytes, n: int, width: float, words: list[_Word], ele
 def read_running_columns(raw: bytes, frame: RunningFrame,
                          ligature_clearances: list[dict] | None = None) -> tuple[ColumnsPage | ColumnsRefusal, ...]:
     """The pages of `_read_running_columns`, after the two checks every PDF reader here runs (`ValueError` for the whole
-    PDF, so the source becomes a stub): the text layer holds no replacement character (U+FFFD, a lost ligature; no mapping is
-    proven for these files), and no wide single-letter glyph (`pdf_ligatures`) is left uncleared (`ligature_clearances`) for these bytes.
+    PDF, so the source becomes a stub): the text layer holds no replacement character (U+FFFD, a lost ligature; this reader
+    takes no mapping for one), and no wide single-letter glyph (`pdf_ligatures`) is left uncleared for these bytes (it takes no
+    proof of a glyph either: only a clearance in `ligature_clearances` lets one through).
     The glyph check is not cached with the pages, because the clearances it reads can change."""
     pages = _read_running_columns(raw, frame)
     check_ligature_glyphs(raw, clearances=ligature_clearances)

@@ -53,10 +53,10 @@ def test_the_refusal_names_the_tool_and_the_byte():
 
 def test_no_pdf_reader_replaces_undecodable_bytes():
     """A source scan that can fail: the only replacing decode left is the UTF-16 of a font's ToUnicode map (pdf_ligatures)."""
-    found = [f"{name}:{n}" for name in READERS if name != "pdf_ligatures.py"
-             for n, line in enumerate((TOOLKIT / name).read_text(encoding="utf-8").splitlines(), 1)
+    found = [(name, line.strip()) for name in READERS
+             for line in (TOOLKIT / name).read_text(encoding="utf-8").splitlines()
              if "decode(" in line and ('"replace"' in line or "errors=" in line)]
-    assert found == []
+    assert found == [("pdf_ligatures.py", 'return ((b"\\0" + raw) if len(raw) % 2 else raw).decode("utf-16-be", "replace")')]
 
 
 # Bytes poppler cannot open: an empty body, an error page saved as .pdf.
