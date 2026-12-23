@@ -18,14 +18,14 @@ def test_the_shipped_manifest_validates():
     assert len(repos) >= 10
 
 
-def test_ten_live_corpora_as_context_md_says():
-    """CONTEXT.md: 'Ten live' since states-career-technical-education joined on 2026-11-19
-    (states-government-it made it nine on 2026-11-11). corpus-gateway's registry holds the
-    other eight until those two pass their pilot tests. This is the count that has been
+def test_eleven_live_corpora_as_context_md_says():
+    """CONTEXT.md: 'Eleven live' since states-adult-education was listed on 2026-12-22
+    (states-career-technical-education made it ten on 2026-11-19, states-government-it nine on 2026-11-11). corpus-gateway's registry holds the
+    other eight until those three pass their pilot tests. This is the count that has been
     written wrong more than once, so the manifest states it and this test pins it."""
     live = corpora.live_corpora(corpora.load_manifest())
-    assert len(live) == 10
-    assert {"states-government-it", "states-career-technical-education"} <= set(live)
+    assert len(live) == 11
+    assert {"states-government-it", "states-career-technical-education", "states-adult-education"} <= set(live)
 
 
 def test_canary_targets_are_live_public_corpora_on_the_ci_track():
@@ -35,7 +35,7 @@ def test_canary_targets_are_live_public_corpora_on_the_ci_track():
     public_live = {r["name"] for r in repos
                    if r["name"] in corpora.live_corpora(repos) and r["visibility"] == "public"}
     assert set(targets) == public_live, \
-        "every live PUBLIC corpus is on the CI track today, so the canary covers all ten of them"
+        "every live PUBLIC corpus is on the CI track today, so the canary covers all eleven of them"
     assert "states-career-technical-education" in targets, \
         "public since 2026-12-11: the release gate clones it like every other corpus"
     for name in targets:

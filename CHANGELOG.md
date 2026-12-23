@@ -4,6 +4,12 @@ Release notes for `corpus-toolkit`, the shared platform every OregonAI corpus pi
 
 ## Unreleased
 
+### Changed — the corpora manifest lists `states-adult-education`
+
+The repo existed in the org and pins the toolkit, but was missing from `corpora.yml`, so propagate-pin's preflight stopped
+v1.42.0 before opening any bump PR. It is now a live, public corpus on the CI track: a propagate-pin target, and one more
+canary leg in the release gate (eleven, was ten). `CORPUS_PIN_TOKEN` must have write access to it.
+
 ## v1.42.0 — 2026-12-22
 
 ### Added — the PDF and HTML format readers are shared: `pdf_to_text`, `pdf_pages`, `pdf_ligatures`, `html_reader` (part of corpus-toolkit#267)
