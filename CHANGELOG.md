@@ -17,7 +17,7 @@ version) and poppler-utils; a missing one is reported by name. `html_reader` nee
 keyed to a corpus came along: what a corpus knows about one of its files, ligature clearances included, is an argument.
 **The text and the refusals are the same as the originals'**, measured over every held snapshot of
 states-career-technical-education: `pdf_to_text` over 607 distinct PDFs (860 files) gave 591 the same text and 16 the
-same refusal, 0 different; the HTML reader over 782 distinct pages (881 files) gave 782 the same, 0 different. No
+same refusal, 0 different; the HTML reader over 782 distinct pages (881 files) gave 782 the same, 0 different.
 One exception type differs on purpose: bytes poppler cannot open (an empty body, an HTML error page saved as `.pdf`)
 raised only `subprocess.CalledProcessError` in the originals; the error is now a `ValueError` as well, as the contract
 says, and still a `CalledProcessError`. No
@@ -25,6 +25,13 @@ existing function changes, and `content_hash`, verification and `html_to_text` c
 MIGRATION.md before adopting: the clearances are no longer read from a file by default.
 
 The toolkit's `tests.yml` now installs poppler-utils and the `pdf` extra so the readers' tests run in CI.
+
+### Fixed — the `semantic-build` extra installs a `tokenizers` that model2vec can use
+
+tokenizers 1.0.0 (2026-12-15) removed `Tokenizer.get_vocab`, which `model2vec==0.8.2` calls when it loads a model, so a fresh
+install of `corpus-toolkit[semantic-build]` could not build an index: `corpus-build-semantic-index` ended in an
+`AttributeError`, and the release gate failed at the template's own build commands. The extra now also names `tokenizers<1`.
+A corpus gets this by moving its toolkit pin. Images already built are not affected.
 
 ## v1.41.0 — 2026-12-13
 
