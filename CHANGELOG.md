@@ -4,6 +4,8 @@ Release notes for `corpus-toolkit`, the shared platform every OregonAI corpus pi
 
 ## Unreleased
 
+## v1.42.0 — 2026-12-22
+
 ### Added — the PDF and HTML format readers are shared: `pdf_to_text`, `pdf_pages`, `pdf_ligatures`, `html_reader` (part of corpus-toolkit#267)
 
 The readers that states-career-technical-education wrote (and states-adult-education copied) now live in the toolkit
