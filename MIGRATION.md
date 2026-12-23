@@ -1737,3 +1737,42 @@ If a corpus's spec says "share that is stubbed" and means the seed list, it can 
 issue). A corpus that wants a stub file per seed stub (option (b)) or a spec amendment (option (c)) needs no toolkit change.
 The first `coverage` call on a large seed list parses its files (about 2 s for 51 files); later calls use a cache keyed on
 each file's size and mtime.
+
+### Unreleased — the shared PDF and HTML readers replace a corpus's copies (part of corpus-toolkit#267)
+
+Nothing is required of a corpus that keeps its own readers: no existing function changed. A corpus that carries copies
+of states-career-technical-education's `src/pdf_pages.py`, `pdf_ligatures.py`, `html_reader.py` and the PDF part of
+`ingest_common.py` can switch once a release ships them:
+
+- add the extra to `requirements.txt`: `corpus-toolkit[pdf] @ git+...` (alongside the extras it already names). It pins
+  `pypdf==7.2.0`, so the corpus's own `pypdf` pin can go. poppler-utils is still the corpus's to install;
+- change the imports:
+
+  | was | is |
+  |---|---|
+  | `src.html_reader` | `corpus_toolkit.html_reader` |
+  | `src.pdf_pages` (`repair_pages`, `read_running_columns`, `RunningFrame`, `ColumnsPage`, `ColumnsRefusal`) | `corpus_toolkit.pdf_pages` |
+  | `src.pdf_ligatures` (`check_ligature_glyphs`, `wide_glyph_uses`, `load_clearances`) | `corpus_toolkit.pdf_ligatures` |
+  | `src.ingest_common` (`pdf_to_text`, `tool_text`, `restore_ligature_holes`, `MIN_PDF_WORDS`, `_LIGATURES`) | `corpus_toolkit.pdf_to_text` (`_LIGATURES` is now `LIGATURES`) |
+  | `src.perkins_pdf.pdftohtml_xml` | `corpus_toolkit.pdf_pages.pdftohtml_xml` |
+
+- **pass the clearances in.** The toolkit reads no `_meta/ligature-clearances.yml` of its own, so a call that passes
+  none refuses every PDF that only a clearance lets through. Give `load_clearances(ROOT / "_meta" /
+  "ligature-clearances.yml")` as `ligature_clearances=` to `pdf_to_text` and `read_running_columns`, and as
+  `clearances=` to every direct `check_ligature_glyphs` call (`perkins_pdf.layout_pages`, Wisconsin's own reader).
+  `load_clearances` now requires the path, and `CLEARANCES_PATH` is gone, so a test that patched it passes records
+  instead. Every record passed in is validated, on every call, as records read from the file are;
+- keep in the corpus: `RESTORED_SNAPSHOTS` and `restored_note`, the clearance file, the date patterns, `_squash`, the
+  rest of `perkins_pdf.py` (`layout_pages` included), `dol_portal.py` and the state readers. A source-scanning test
+  that looked for the moved files under `src/` covers only what stays;
+- a missing poppler now raises `pdf_to_text.PdfReaderError` (a `ValueError`) instead of `FileNotFoundError`. It is not
+  a fact about the PDF, so do not let it become a stub;
+- a poppler tool that cannot read the bytes now raises an error that is a `ValueError` as well as the
+  `subprocess.CalledProcessError` the copies raised, so a caller that catches either keeps working and one that catches
+  only `ValueError` stubs the source instead of stopping;
+- delete the copies and their tests. Each adoption PR re-derives every document and shows that no text changed.
+
+**The text does not change** for states-career-technical-education's snapshots (the measurement is in CHANGELOG.md). It
+was not measured over states-adult-education's or states-government-it's. states-government-it's readers are older and
+different: its adoption starts from a run over its held PDFs that lists every refusal (corpus-toolkit#267).
+

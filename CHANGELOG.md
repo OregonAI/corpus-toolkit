@@ -4,6 +4,28 @@ Release notes for `corpus-toolkit`, the shared platform every OregonAI corpus pi
 
 ## Unreleased
 
+### Added — the PDF and HTML format readers are shared: `pdf_to_text`, `pdf_pages`, `pdf_ligatures`, `html_reader` (part of corpus-toolkit#267)
+
+The readers that states-career-technical-education wrote (and states-adult-education copied) now live in the toolkit
+(ADR-0020): `corpus_toolkit.pdf_to_text.pdf_to_text` (`pdftotext -layout` with its refusals),
+`corpus_toolkit.pdf_pages` (doubled text layers and two-panel pages repaired; running-text columns, opt-in),
+`corpus_toolkit.pdf_ligatures` (the ligature glyph a font reads as one letter) and `corpus_toolkit.html_reader` (the
+HTML tree reader). The PDF modules need the new extra `corpus-toolkit[pdf]` (`pypdf==7.2.0`, exactly the tested
+version) and poppler-utils; a missing one is reported by name. `html_reader` needs neither.
+
+**Their output is public surface** (ADR-0020 point 3). The contract is in the new `docs/format-readers.md`. Nothing
+keyed to a corpus came along: what a corpus knows about one of its files, ligature clearances included, is an argument.
+**The text and the refusals are the same as the originals'**, measured over every held snapshot of
+states-career-technical-education: `pdf_to_text` over 607 distinct PDFs (860 files) gave 591 the same text and 16 the
+same refusal, 0 different; the HTML reader over 782 distinct pages (881 files) gave 782 the same, 0 different.
+One exception type differs on purpose: bytes poppler cannot open (an empty body, an HTML error page saved as `.pdf`)
+raised only `subprocess.CalledProcessError` in the originals; the error is now a `ValueError` as well, as the contract
+says, and still a `CalledProcessError`. No
+existing function changes, and `content_hash`, verification and `html_to_text` call none of the new modules. See
+MIGRATION.md before adopting: the clearances are no longer read from a file by default.
+
+The toolkit's `tests.yml` now installs poppler-utils and the `pdf` extra so the readers' tests run in CI.
+
 ### Fixed — the `semantic-build` extra installs a `tokenizers` that model2vec can use
 
 tokenizers 1.0.0 (2026-12-15) removed `Tokenizer.get_vocab`, which `model2vec==0.8.2` calls when it loads a model, so a fresh

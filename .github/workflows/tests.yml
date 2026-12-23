@@ -56,6 +56,14 @@ jobs:
           echo "89d4c9d97818c62a97157f0072844e4602c6cee795bf84abd1aee7273abcda99  /tmp/pandoc.deb" | sha256sum -c -
           sudo dpkg -i /tmp/pandoc.deb
           pandoc --version | head -1
+      # poppler-utils: the PDF reader (corpus_toolkit/pdf_to_text.py, corpus-toolkit#267) runs pdftotext and pdftohtml. Ubuntu's
+      # package, as the reusable workflows and the corpora install it. With CI=true a missing tool FAILS tests/test_pdf_*.py
+      # (tests/pdf_needs.py), so they cannot pass unread. The step prints the version so a change of it is visible in the log.
+      - name: Install poppler-utils
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q && sudo apt-get install -y poppler-utils
+          pdftotext -v
       - name: Install
         # The mcp extra is a TEST dependency, not just a runtime one: test_mount_path.py
         # exercises the streamable-HTTP mount for real. Installing only .[test] made that
@@ -65,7 +73,8 @@ jobs:
         #
         # The xlsx extra is installed for the same reason: tests/test_xlsx_to_text.py needs openpyxl
         # (corpus-toolkit#239), and with CI=true a missing openpyxl FAILS it rather than skipping.
-        run: pip install -e ".[mcp,test,xlsx]" "${{ matrix.mcp-spec }}"
+        # The pdf extra likewise: tests/test_pdf_*.py need pypdf (corpus-toolkit#267).
+        run: pip install -e ".[mcp,test,xlsx,pdf]" "${{ matrix.mcp-spec }}"
       - name: Report which SDK is actually under test
         # Not decoration. The whole matrix is worthless if both legs silently resolve to
         # the same SDK — the suite would pass twice and prove one thing. Print the major
