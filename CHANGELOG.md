@@ -4,6 +4,13 @@ Release notes for `corpus-toolkit`, the shared platform every OregonAI corpus pi
 
 ## Unreleased
 
+### Fixed — the `semantic-build` extra installs a `tokenizers` that model2vec can use
+
+tokenizers 1.0.0 (2026-12-15) removed `Tokenizer.get_vocab`, which `model2vec==0.8.2` calls when it loads a model, so a fresh
+install of `corpus-toolkit[semantic-build]` could not build an index: `corpus-build-semantic-index` ended in an
+`AttributeError`, and the release gate failed at the template's own build commands. The extra now also names `tokenizers<1`.
+A corpus gets this by moving its toolkit pin. Images already built are not affected.
+
 ## v1.41.0 — 2026-12-13
 
 ### Added — `coverage` also reports the stubs a corpus keeps only in its seed list (corpus-toolkit#252)
