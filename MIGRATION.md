@@ -1776,3 +1776,23 @@ of states-career-technical-education's `src/pdf_pages.py`, `pdf_ligatures.py`, `
 was not measured over states-adult-education's or states-government-it's. states-government-it's readers are older and
 different: its adoption starts from a run over its held PDFs that lists every refusal (corpus-toolkit#267).
 
+
+### Unreleased — one page returned for many different documents is a ninth outcome, `identical_page`
+
+A corpus that only runs the drift job changes nothing. A run without such a page and without a throttled source writes the
+same bytes as before. A run that has one writes the new string to `source-outcomes.json` (`sources[].outcome`, `totals`, per
+group) and `drift-state.json` (`sources[].outcome`, `last_run.totals`, and `last_run.identical_pages`: the page's hash, the
+number of sources, one address); `DRIFT.md` says it in words, "one page for many documents". A held `changed` record carries
+`held_identical_page_at`.
+
+* A consumer that switches on `outcome` must expect the new string.
+* **A consumer that reads only `changed-sources.tsv` cannot tell "did not change" from "could not be checked".** That was
+  already so for a failed fetch and a throttle; these sources now leave that file too. Read
+  `source-outcomes.json`: only `changed` and `unchanged` were compared.
+* **executive-regulatory-frameworks' `src/bulletin_report.py` is such a consumer.** With one page for every rule it used to
+  see everything move and withhold its claims; it would now say that nothing moved. Today it cannot get that far (its drift
+  step needs more than its 90 minutes, and it stops on eight versioned ids). Before either is repaired, let it read
+  `source-outcomes.json`, or retire it.
+* If that page really is the document of some of your sources, the run cannot know it: ten or more addresses of one document
+  that have no baseline yet, or an index page that changed while retired addresses redirect to it. Write the document's hash
+  into the manifest by hand: a source whose recorded baseline IS the page is compared as before.

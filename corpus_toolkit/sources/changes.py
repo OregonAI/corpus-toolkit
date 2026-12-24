@@ -50,7 +50,8 @@ scans will not see agreement even there (corpus-toolkit#175).
 AN UNSEEDED SOURCE IS NOT A CHANGED SOURCE (ADR 0010, corpus-toolkit#145). `sha256: ''`
 compares unequal to everything, so it is reported `no_baseline`, seeded, and never counted
 as drift. It is still in `changed-sources.tsv` with an empty `old` column, because that
-file's meaning predates this rule and corpus repos read it positionally.
+file's meaning predates this rule and corpus repos read it positionally. (Not when what it
+got is one page for many documents, below: then it is neither seeded nor in that file.)
 
 A FETCH FAILURE THAT NEVER STOPS IS DIFFERENT FROM ONE THAT NEVER STARTED
 (corpus-toolkit#166). `--strict` treats any fetch failure as fatal; default mode treats an
@@ -68,24 +69,28 @@ before fetching anything.
 
 * `changed-sources.tsv`, at the corpus root. Four tab-separated columns —
   `id, url, old_sha256, new_sha256` — one row per source whose hash MOVED, in manifest
-  order. STABLE SINCE ITS INTRODUCTION and pinned by test: a corpus repo may keep reading
-  it positionally (executive-regulatory-frameworks' bulletin report does). It only ever
-  answers "what changed", never "what happened to everything else" (corpus-toolkit#160).
+  order, except a source that got one page many documents got (below): that page says nothing
+  about it. The columns are STABLE SINCE THE FILE'S INTRODUCTION and pinned by test: a corpus
+  repo may keep reading it positionally (executive-regulatory-frameworks' bulletin report
+  does). It only ever answers "what changed", never "what happened to everything else"
+  (corpus-toolkit#160).
   It carries NO limit marker and its four columns cannot: on a `--limit` run it lists only
   the CHECKED sources that changed, it is rewritten whole each invocation, and a source
   absent from it may simply not have been checked. A reader that treats absence as "held
   still" must read `source-outcomes.json`'s `limit` block first (corpus-toolkit#204).
   `access-failures.json` likewise describes the checked sources only.
 * `source-outcomes.json`, at the corpus root (corpus-toolkit#160) — THIS RUN's observation
-  of every in-scope source: one of six outcomes (`changed`, `unchanged`, `no_baseline`,
-  `fetch_failed`, `unreadable_json`, `watch_path_missing`), plus the per-group breakdown
-  and run totals. A source outside `--group` scope is absent from it. STABILITY: the
-  top-level shape, the six strings and the keys of a `groups` entry are the contract;
-  `schema_version` bumps on a breaking change; additive fields are not breaking.
+  of every in-scope source: one of the outcomes `SourceOutcome` names (`changed`, `unchanged`,
+  `no_baseline`, `fetch_failed`, `unreadable_json`, `watch_path_missing`, `archive_unreadable`,
+  and, only in a run that had one, `rate_limited` and `identical_page`), plus the per-group
+  breakdown and run totals. Only `changed` and `unchanged` were compared. A source outside
+  `--group` scope is absent from it. STABILITY: the top-level shape, those strings and the keys
+  of a `groups` entry are the contract; `schema_version` bumps on a breaking change; additive
+  fields and a further outcome are not breaking.
 * `access-failures.json`, at the corpus root (corpus-toolkit#166) — one record per source
   CURRENTLY on a fetch-failure streak: consecutive failed runs and the date the streak
-  began. Present only while the last observation was `fetch_failed`; a source outside this
-  run's `--group` scope is HELD; one retired from an enumerated group is pruned.
+  began. Present only while the last observation was `fetch_failed` or `identical_page`; a source
+  outside this run's `--group` scope is HELD; one retired from an enumerated group is pruned.
 * `drift-state.json` and `DRIFT.md`, at the corpus root (ADR 0015) — the ROLLING view.
   One record per source the corpus knows about, carrying its LAST observation, the date a
   change was first observed against the current baseline, and when it was seeded or its
@@ -120,9 +125,17 @@ reported as `rate-limited by <host>: N source(s)`, counted toward the >20% red l
 failures, its access-failure streak held. A source last recorded `changed` keeps that record
 (marked "not re-checked") rather than losing it to the throttle.
 
-Exit codes: 0 on a run that could do its job — drift is a signal, not an error. 1 when a
-fetch fails under `--strict`; when failures are systemic (>20% of fetches); when the scope
-came out empty so nothing was checked; when a manifest rewrite was refused; and,
+ONE PAGE FOR MANY DOCUMENTS. A page that comes back for ten or more different documents in one run
+is the new version of none of them (`_identical_pages`): those sources are outcome `identical_page`,
+could not check, whatever the HTTP status said. Never changed, never gone, never recorded as a
+baseline, counted toward the >20% red line with the failures. Unlike a throttle it advances the
+access-failure streak, because it does not have to pass by itself. A source last recorded `changed`
+keeps that record, as above, unless the change was to that very page.
+
+Exit codes: 0 on a run that could do its job — drift is a signal, not an error. 1 when a source
+could not be fetched, was throttled or got one page for many documents under `--strict`; when
+more than 20% of the run was, in any mix of the three; when the scope came out empty so nothing
+was checked; when a manifest rewrite was refused; and,
 regardless of `--strict`, when a `watch`-declared source returned a document missing a
 declared path or one that will not parse as json — the bytes ARRIVED, so this is not
 upstream being briefly unreachable, and the source stays uncompared on every run until
@@ -151,6 +164,7 @@ from corpus_toolkit.config import (iter_manifest_sources,
 from corpus_toolkit.repo import (ArchiveUnreadable, WatchedDocumentUnreadable,
                                  WatchedPathMissing, ZIP_MEMBER_FORMATS, content_hash)
 from corpus_toolkit.sources import drift_report, pacing, tls
+from corpus_toolkit.sources.fetch import sniff
 
 # The header is the conventional crawler form (ADR-0019): colorado.gov's firewall refuses an
 # agent without the `Mozilla/5.0` prefix. Robots directives are NOT matched on the header but
@@ -439,7 +453,8 @@ def _update_access_failures(prior: dict[tuple[str, str], AccessFailureRecord],
 
     * `outcome == "fetch_failed"` — the streak continues (or begins): consecutive_failures
       increments, `first_failed_at` is carried over from the existing record (or set to
-      TODAY if this is the first failure of a new streak).
+      TODAY if this is the first failure of a new streak). `identical_page` counts the same:
+      the address answered, and not with its document, so we did not get to it.
     * Any other outcome for an IN-SCOPE source — the fetch succeeded, in the sense that
       bytes arrived (`changed`, `unchanged`, `no_baseline`, `unreadable_json`,
       `watch_path_missing` are all successful fetches per this module's own docstring: "the
@@ -467,7 +482,7 @@ def _update_access_failures(prior: dict[tuple[str, str], AccessFailureRecord],
     state = dict(prior)
     for o in outcomes:
         key = (o.group, o.id)
-        if o.outcome == "fetch_failed":
+        if o.outcome in ("fetch_failed", IDENTICAL_PAGE):
             existing = prior.get(key)
             streak = (existing.consecutive_failures if existing else 0) + 1
             first_failed = existing.first_failed_at if existing else today.isoformat()
@@ -832,9 +847,10 @@ class SourceOutcome(NamedTuple):
     (corpus-toolkit#160) writes one of per source, so that "was this compared" never has to
     be inferred from a source's absence the way `changed-sources.tsv` alone requires.
 
-    `outcome` is ONE OF SEVEN MUTUALLY EXCLUSIVE STRINGS, chosen the same way the fetch loop
+    `outcome` is ONE OF MUTUALLY EXCLUSIVE STRINGS, chosen the same way the fetch loop
     already branches — this does not re-decide anything, it names the branch that was
-    already taken:
+    already taken. The seven below, `RATE_LIMITED`, and `IDENTICAL_PAGE`, the one that is settled
+    after the loop because only the whole run can see it:
 
     * `"changed"`   — fetched, compared to a recorded baseline, and the hash moved.
     * `"unchanged"` — fetched, compared to a recorded baseline, and it did not move.
@@ -877,6 +893,48 @@ this run, so the source was NOT checked. Not `fetch_failed` (nothing is known ab
 or the host's health), never `changed`, never gone. It appears in `source-outcomes.json`'s
 `totals` and per-group tallies ONLY on a run that had one, so a run with no 429 writes the same
 bytes as before; absent means zero."""
+IDENTICAL_PAGE = "identical_page"
+"""A ninth outcome, kept out of `OUTCOMES` for the same reason: the source's address answered, with a
+page that came back for at least `IDENTICAL_PAGE_MIN` different documents in the same run. That page is
+the new version of none of them, so the source was NOT checked: never `changed`, never gone, never
+recorded as a baseline. It says nothing about why: a block page, an error page sent with HTTP 200 and
+one landing page for retired documents look the same from here."""
+IDENTICAL_PAGE_MIN = 10
+"""Ten different documents. On 2026-12-23 the most addresses recorded with ONE document was 9
+(executive-regulatory-frameworks' `Link to OAR-xx.pdf`; 19,344 sources with a recorded hash in 11
+corpora), and in 23 drift runs with changes from October to December at most 2 sources moved to the
+same new page. On 2026-12-06 it was 5,165."""
+
+
+def _page_hash(raw: bytes, fmt: str, new: str, patterns) -> str:
+    """The hash that tells whether two sources got the same page: `new`, the one the source is
+    compared by, except where an address that should hold a file answered with a web page. `new` is
+    then over the raw bytes, which a number per request changes; the page is hashed as the HTML it is.
+    """
+    if fmt not in ("html", "xml") and sniff(raw, fmt) in ("html", "xml"):
+        return content_hash(raw, "html", patterns)
+    return new
+
+
+def _identical_pages(pages: list[tuple[str, "ChangedSource"]]) -> dict[str, list["ChangedSource"]]:
+    """hash of a page -> the sources that got it, for every page too many documents got.
+
+    `pages` has every source that got a page other than the one its manifest records: changed or
+    unseeded. A source whose own baseline IS the page is not in it, and stays `unchanged`.
+
+    COUNTS DOCUMENTS, NOT SOURCES. Sources that cite one address (a page anchor), and addresses that
+    recorded one baseline, are one document, and one document that changes is ordinary drift however
+    many sources name it. An unseeded source has no baseline to tell it from another, so its address
+    stands for it. Where both kinds of sharing meet, the smaller of the two counts is an upper limit.
+    """
+    by_page: dict[str, list[ChangedSource]] = {}
+    for page, c in pages:
+        by_page.setdefault(page, []).append(c)
+
+    def documents(sources: list[ChangedSource]) -> int:
+        address = {c: urllib.parse.urldefrag(c.url).url for c in sources}
+        return min(len(set(address.values())), len({c.old or address[c] for c in sources}))
+    return {page: cs for page, cs in by_page.items() if documents(cs) >= IDENTICAL_PAGE_MIN}
 
 
 def _source_outcomes_report(outcomes: list[SourceOutcome], n_total: int,
@@ -934,8 +992,8 @@ def _source_outcomes_report(outcomes: list[SourceOutcome], n_total: int,
         raise RuntimeError(
             f"source-outcomes: {len(outcomes)} outcomes for {n_total} in-scope sources — "
             f"a fetch-loop branch appended no outcome")
-    any_limited = any(o.outcome == RATE_LIMITED for o in outcomes)
-    names = OUTCOMES + ((RATE_LIMITED,) if any_limited else ())
+    seen = {o.outcome for o in outcomes}
+    names = OUTCOMES + tuple(o for o in (RATE_LIMITED, IDENTICAL_PAGE) if o in seen)
     totals = {"total": n_total, **{o: 0 for o in names}}
     groups: dict[str, dict] = {}
     for o in outcomes:
@@ -1066,13 +1124,18 @@ class RunVerdict(NamedTuple):
     rate_limited_text: str = ""
     # `--strict` and a source the host throttled: red, and said as that (nothing FAILED).
     strict_rate_limited: bool = False
+    # The same pair for `identical_page`: sources that got one page for many documents.
+    identical_page_systemic: bool = False
+    identical_page_text: str = ""
+    strict_identical_page: bool = False
 
     @property
     def red(self) -> bool:
         return bool(self.strict_failed or self.systemic or self.nothing_checked
                     or self.refused_write or self.watch_failed or self.unreadable
                     or self.archive_unreadable or self.rate_limited_systemic
-                    or self.strict_rate_limited)
+                    or self.strict_rate_limited or self.identical_page_systemic
+                    or self.strict_identical_page)
 
     def reasons(self) -> list[str]:
         out = []
@@ -1081,10 +1144,16 @@ class RunVerdict(NamedTuple):
         if self.strict_rate_limited:
             out.append("a source was rate-limited under --strict (the host throttled us; "
                        "nothing was checked there, and no fetch failed)")
+        if self.strict_identical_page:
+            out.append("a source got one page for many documents under --strict (it was not "
+                       "checked, and no fetch failed)")
         if self.systemic:
             out.append("systemic fetch failure (>20% of fetches failed: an outage or a block)")
-        if self.rate_limited_systemic:
-            out.append(f"{self.rate_limited_text} — over 20% of the run could not be "
+        over = [text for red, text in ((self.rate_limited_systemic, self.rate_limited_text),
+                                       (self.identical_page_systemic, self.identical_page_text))
+                if red]
+        if over:
+            out.append(f"{'; '.join(over)} — over 20% of the run could not be "
                        f"checked, so it is not a clean run")
         if self.nothing_checked:
             out.append("nothing was in scope, so nothing was checked")
@@ -1172,12 +1241,13 @@ def main():
                          "per-corpus policy decision and must not arrive as a surprise "
                          "behaviour change in a toolkit bump (corpus-toolkit#29).")
     ap.add_argument("--strict", action="store_true",
-                    help="exit 1 on ANY fetch failure (the pre-M4 behavior). Default "
+                    help="exit 1 on ANY fetch failure (the pre-M4 behavior), and on any "
+                         "source that was throttled or got one page for many documents. Default "
                          "tolerates isolated failures: over ~2,000 sources a weekly "
                          "run has a near-certain transient, and one dead fetch "
                          "failing the whole run is how ERF's drift detection ended "
-                         "up retired with 813 sources frozen. Systemic failure "
-                         "(>20%% of fetches) still exits 1 either way.")
+                         "up retired with 813 sources frozen. More than 20%% of the run "
+                         "not checked still exits 1 either way.")
     ap.add_argument("--limit", type=_positive_int, metavar="N", default=None,
                     help="check at most N sources this run, across the selected groups: "
                          "never-checked first, then the oldest `last_checked_at` in "
@@ -1240,6 +1310,9 @@ def main():
     uncompared_counts: dict[tuple[str, str], int] = {}
     per_group: dict[str, dict] = {}
     fetched: dict[tuple[str, str], str] = {}
+    # (hash of the page, source) for every source that got another page than its manifest records,
+    # so that the end of the run can see one page that many of them got.
+    pages: list[tuple[str, ChangedSource]] = []
     in_scope: set[tuple[str, str]] = set()
     n_total = n_unseeded = 0
     # NAMED, not only counted. Since corpus-toolkit#145 an unseeded source files no ticket,
@@ -1264,12 +1337,13 @@ def main():
                        for g in config_mod.load_source_manifest_groups(config)}
     checked_groups = declared_groups & set(args.group) if args.group else declared_groups
     validate_watch_declarations(manifest_sources)
-    # `--limit` (corpus-toolkit#204). `enumerated` is every source of the selected groups, the
+    # `--limit` (corpus-toolkit#204). `baselines` has every source of the selected groups, the
     # set the PRUNING rules need: a source this run did not check is still in the manifest,
     # so it is held, not retired. `in_scope` below stays the sources actually CHECKED, which
     # is what every count, outcome and baseline write is about.
     prior_state = drift_report.load_drift_state(config.root)
-    enumerated = {(s.get("_group", "manifest"), s["id"]) for s in manifest_sources}
+    baselines = {(s.get("_group", "manifest"), s["id"]): str(s.get("sha256") or "").strip()
+                 for s in manifest_sources}
     manifest_sources_all = manifest_sources
     manifest_sources, unchecked_sources = _select_for_limit(
         manifest_sources_all, prior_state, args.limit)
@@ -1448,8 +1522,11 @@ def main():
             # (corpus-toolkit#69) and the spend loop is far from the only scope that knows
             # `gname`. It is NOT written to the tsv: that file is read by corpus repos, so
             # its four columns are public surface.
-            changed.append(ChangedSource(gname, sid, url, old, new))
+            c = ChangedSource(gname, sid, url, old, new)
+            changed.append(c)
             stats["changed"] += 1
+            if not s.get("watch"):   # that hash is of a few values, which documents may share
+                pages.append((_page_hash(raw, fmt, new, patterns), c))
             # An unseeded source is about to be SEEDED, not reported as drift (ADR 0010,
             # 0015); printing CHANGED for it is the misreading this module exists to refuse.
             if old:
@@ -1468,6 +1545,25 @@ def main():
             ("changed" if new != old else "unchanged") if _was_compared(old)
             else "no_baseline",
             _was_compared(old)))
+
+    # ONE PAGE FOR MANY DOCUMENTS. Only the whole run can see it, so it is settled here, before any
+    # file is written or baseline recorded, and what the loop counted for these sources is taken back.
+    identical = _identical_pages(pages)
+    not_checked = [c for cs in identical.values() for c in cs]
+    if not_checked:
+        gone = set(not_checked)
+        changed = [c for c in changed if c not in gone]
+        entries = {(c.group, c.id, c.url) for c in not_checked}
+        outcomes = [o._replace(outcome=IDENTICAL_PAGE) if (o.group, o.id, o.url) in entries else o
+                    for o in outcomes]
+        for c in not_checked:
+            key, stats = (c.group, c.id), per_group[c.group]
+            stats["changed"] -= 1
+            stats["compared"] -= bool(c.old)
+            stats["uncompared"] += 1
+            uncompared_counts[key] = uncompared_counts.get(key, 0) + 1
+            if fetched.get(key) == c.new:
+                del fetched[key]
 
     out = config.root / "changed-sources.tsv"
     # Detection order, i.e. manifest order — unchanged by #69's reordering, which applies
@@ -1497,7 +1593,7 @@ def main():
     # outside that was never touched this run and its existing entries must be HELD, not
     # cleared (see `_update_access_failures`).
     prior_access_state = _load_access_failures(config)
-    access_state = _update_access_failures(prior_access_state, outcomes, enumerated,
+    access_state = _update_access_failures(prior_access_state, outcomes, set(baselines),
                                            checked_groups, _utcnow_date(), declared_groups)
     _write_access_failures(config, access_state)
 
@@ -1544,14 +1640,15 @@ def main():
     # ONE DEFINITION of "not compared", used on every line that says it: in scope and never
     # compared to a baseline. Three adjacent lines once carried three different sets.
     not_compared = (len(failed) + len(rate_limited) + len(watch_failed) + len(unreadable)
-                    + len(archive_unreadable))
+                    + len(archive_unreadable) + len(not_checked))
     why = ", ".join(filter(None, [
         f"{len(failed)} fetch failed" if failed else "",
         f"{len(rate_limited)} rate-limited" if rate_limited else "",
         f"{len(watch_failed)} watched path missing" if watch_failed else "",
         f"{len(unreadable)} body not parseable as json" if unreadable else "",
         f"{len(archive_unreadable)} archive not a single member" if archive_unreadable
-        else ""]))
+        else "",
+        f"{len(not_checked)} one page for many documents" if not_checked else ""]))
     uncompared = f"{not_compared} not compared ({why}), " if not_compared else ""
     print(f"\n{len(drifted)} changed, {len(failed)} fetch failure(s), {uncompared}"
           f"{n_unseeded} with no recorded baseline, of {n_total} checked.")
@@ -1707,6 +1804,16 @@ def main():
               f"Retry-After) past the retries, or had already been given up on. See "
               f"`drift_pacing:` in _meta/corpus.yml.", file=sys.stderr)
         _annotate("Sources rate-limited, not checked", rate_limited_text)
+    identical_page_text = "; ".join(
+        f"one page for {len(cs)} source(s) ({page[:12]}…), such as {cs[0].url}"
+        for page, cs in sorted(identical.items(), key=lambda kv: (-len(kv[1]), kv[0])))
+    if not_checked:
+        print(f"{identical_page_text}. That page is the new version of none of them, so they were "
+              f"NOT checked this run (never \"changed\", never gone, not seeded), whatever the "
+              f"CHANGED and SEEDING lines above say. Open one address to see what is served: a "
+              f"block, an error page sent with HTTP 200, or one page where the documents used to "
+              f"be.", file=sys.stderr)
+        _annotate("One page for many documents, not checked", identical_page_text)
     if failed:
         print("failed sources (a fact about our access, not about upstream): "
               + ", ".join(failed[:20]) + ("…" if len(failed) > 20 else ""))
@@ -1729,14 +1836,17 @@ def main():
     # The reason names the throttle; it is not called an outage.
     # Not when the failures ALONE are already over the line: that run is red as a systemic
     # failure, and a second reason claiming the 20% would pin it on the throttle.
-    unchecked_over = bool(rate_limited and n_total
-                          and len(failed) / n_total <= 0.20
-                          and (len(failed) + len(rate_limited)) / n_total > 0.20)
+    # So do sources that got one page for many documents: they were not checked either.
+    unchecked_over = bool(n_total and len(failed) / n_total <= 0.20
+                          and (len(failed) + len(rate_limited) + len(not_checked)) / n_total > 0.20)
     verdict = RunVerdict(strict_failed=bool(failed and args.strict),
                          strict_rate_limited=bool(rate_limited and args.strict),
                          systemic=bool(systemic),
-                         rate_limited_systemic=unchecked_over,
+                         rate_limited_systemic=bool(unchecked_over and rate_limited),
                          rate_limited_text=rate_limited_text,
+                         strict_identical_page=bool(not_checked and args.strict),
+                         identical_page_systemic=bool(unchecked_over and not_checked),
+                         identical_page_text=identical_page_text,
                          nothing_checked=nothing_checked,
                          refused_write=bool(recorded and recorded["refused"]),
                          watch_failed=len(watch_failed), unreadable=len(unreadable),
@@ -1748,7 +1858,8 @@ def main():
     today = _utcnow_date()
     state = drift_report.update_drift_state(
         prior_state, outcomes, changed,
-        seeded=seeded_keys, accepted=accepted_keys, in_scope=enumerated,
+        seeded=seeded_keys, accepted=accepted_keys, baselines=baselines,
+        identical_pages={c.new for c in not_checked},
         checked_groups=checked_groups, declared_groups=declared_groups, today=today)
     last_run = {
         "date": today.isoformat(),
@@ -1760,13 +1871,17 @@ def main():
         **({"limit": limit_info} if limit_info else {}),
         **({"rate_limited_hosts": dict(sorted(rate_limited_hosts.items()))}
            if rate_limited else {}),
+        **({"identical_pages": [{"page": page, "sources": len(cs), "example": cs[0].url}
+                                for page, cs in sorted(identical.items())]}
+           if identical else {}),
         "totals": {"total": n_total, "changed": len(drifted),
                    "unchanged": sum(1 for o in outcomes if o.outcome == "unchanged"),
                    "seeded": len(seeded_keys), "accepted": len(accepted_keys),
                    "fetch_failed": len(failed), "unreadable_json": len(unreadable),
                    "watch_path_missing": len(watch_failed),
                    "archive_unreadable": len(archive_unreadable),
-                   **({"rate_limited": len(rate_limited)} if rate_limited else {})},
+                   **({"rate_limited": len(rate_limited)} if rate_limited else {}),
+                   **({"identical_page": len(not_checked)} if not_checked else {})},
     }
     drift_report.write_drift_state(config.root, state, last_run)
     drift_report.write_report(config.root, drift_report.render_drift_md(

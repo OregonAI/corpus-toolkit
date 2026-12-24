@@ -73,8 +73,10 @@ _Avoid_: bulk finding, group issue — both read as a diagnosis of the group
 
 **Source outcome** — the classification `source-outcomes.json` records for every source a
 drift run had in scope: `changed`, `unchanged`, `no_baseline`, `fetch_failed`,
-`unreadable_json`, or `watch_path_missing` (plus `archive_unreadable`, and `rate_limited` on a run
-whose host throttled it: could not check, ADR-0021). Introduced because `changed-sources.tsv`
+`unreadable_json`, or `watch_path_missing` (plus `archive_unreadable`, `rate_limited` on a run
+whose host throttled it: could not check, ADR-0021, and `identical_page`: the address returned one
+page that many different documents' addresses returned in the same run, so it is the new version of
+none of them: could not check). Introduced because `changed-sources.tsv`
 reports only `changed` — a source that was compared and held still, one whose fetch
 failed, and one out of this run's scope were all equally absent from any artifact, so a
 run in which every fetch failed and a run with no drift wrote the same empty file
@@ -83,9 +85,9 @@ run in which every fetch failed and a run with no drift wrote the same empty fil
 finding: there was no recorded hash to compare the fetched bytes against, so neither word
 would be true of it.
 _Avoid_: "not compared" as a synonym for any single one of the non-`changed` outcomes —
-four of the six describe a source nothing compared, for four different reasons with four
-different remedies, and the whole point of naming them is that a consumer no longer has to
-guess which one applied.
+all but `changed` and `unchanged` describe a source nothing compared, each for its own reason with
+its own remedy, and the whole point of naming them is that a consumer no longer has to guess which
+one applied.
 
 **Access failure** — a source whose fetch has failed for `access-failures.json`'s two
 persisted counts, `consecutive_failures` and `first_failed_at`, to reach the operator's
@@ -93,12 +95,12 @@ threshold: 2 consecutive failed runs, or 14 elapsed days since the first of thos
 failures, whichever comes first (corpus-toolkit#166). It is marked **escalated** in `DRIFT.md`
 (ADR 0015; until v1.34.0 it filed one `Access failure:` issue) — a section of its own, never
 mixed into the changed-since-baseline list, because it is a fact about OUR access to a
-source and not about what changed. `fetch_failed` (a `Source outcome`, above) is the per-run observation; an
-access failure is what a streak of that observation becomes once it crosses the threshold
-and stops being noise. The state artifact holds a source only while its MOST RECENT
-observation was `fetch_failed`; any other outcome clears it, and a source or a whole group
-retired from the manifest is pruned from it rather than kept asserting a dead source is
-still failing.
+source and not about what changed. `fetch_failed` or `identical_page` (each a `Source outcome`, above)
+is the per-run observation; an access failure is what a streak of them becomes once it crosses the
+threshold and stops being noise. The state artifact holds a source only while its MOST RECENT
+observation was one of those two; any other outcome clears it (`rate_limited` leaves it as it was),
+and a source or a whole group retired from the manifest is pruned from it rather than kept asserting
+a dead source is still failing.
 _Avoid_: "drift", "changed" for this — an access failure asserts nothing about upstream,
 only that the tool's own fetches have not been arriving; conflating the two is the exact
 confusion the separate label exists to prevent.
