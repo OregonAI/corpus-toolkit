@@ -4,6 +4,8 @@ Release notes for `corpus-toolkit`, the shared platform every OregonAI corpus pi
 
 ## Unreleased
 
+## v1.42.1 — 2026-12-24
+
 ### Fixed — one page returned for many different documents is "could not check", not a change
 
 On 2026-12-06 the state's rules site answered 5,165 different rules of executive-regulatory-frameworks with one
