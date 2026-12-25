@@ -100,10 +100,11 @@ jobs:
           python-version: "3.12"
       - run: sudo apt-get update -q && sudo apt-get install -y poppler-utils
       - run: pip install ./.toolkit
-      # RED MEANS THE RUN COULD NOT DO ITS JOB, never that upstream changed: systemic fetch
-      # failure (>20%), nothing in scope, a refused manifest rewrite, or a watched source
-      # that arrived and still could not be compared (`RunVerdict` in changes.py, mirrored
-      # in DRIFT.md's "Last run"). Do not paper over it with `continue-on-error`.
+      # RED MEANS THE RUN COULD NOT DO ITS JOB, never that upstream changed: over 20% of the
+      # sources could not be checked (failed, throttled, or one page for many documents), nothing
+      # in scope, a refused manifest rewrite, or a watched source that arrived and still could
+      # not be compared (`RunVerdict` in changes.py, mirrored in DRIFT.md's "Last run"). Do not
+      # paper over it with `continue-on-error`.
       - name: Detect drift, seed what has no baseline, write DRIFT.md
         id: detect
         env:

@@ -4,6 +4,33 @@ Release notes for `corpus-toolkit`, the shared platform every OregonAI corpus pi
 
 ## Unreleased
 
+### Fixed — one page returned for many different documents is "could not check", not a change
+
+On 2026-12-06 the state's rules site answered 5,165 different rules of executive-regulatory-frameworks with one
+identical page and HTTP 200, and `corpus-detect-changes` called every one of them changed. A source is compared only
+with its own baseline, so nothing in the run could see that the page belonged to none of them. A run that reached its end
+would have recorded 5,165 changes and been green, and a source with no baseline would have been seeded with that page.
+
+- **New outcome `identical_page`**: ten or more different documents that return one page in one run were not checked.
+  Never `changed`, never in `changed-sources.tsv`, never seeded and never accepted by `--record-baseline=refresh`. A
+  document is counted once: sources that cite one address, and addresses that recorded one baseline, are one document.
+- The run says so (a `::warning::` with the number, the page's hash and an address to open), counts them toward the 20% red
+  line together with failed fetches and throttles, and gives that as the reason. `--strict` fails on one.
+- `DRIFT.md` names the page under "Last run" and lists the sources under "Access failures": a second such run in a row, or
+  14 days, escalates them (ADR-0013). A source an earlier run saw changed keeps that record, marked "not re-checked", unless
+  the change was to that very page.
+- **Two corrections to held records, for a throttle as well.** They no longer count toward "Groups whose every compared
+  source changed": the run that held them compared nothing there (it would have said "438 of 438"). And a record is not held
+  once the manifest's baseline has moved: the corpus has taken a new version in, so the recorded change is over.
+- Ten, because today at most nine addresses are recorded with one document (19,344 sources with a recorded hash in 11
+  corpora), and in the 23 other drift runs from October to December that saw a change, at most two sources moved to the same
+  new page.
+- The block page the same site shows today carries a support number per request. It is covered, also where a PDF should be,
+  because that number is written as if it were a tag, which normalization removes.
+- Not covered: a page whose visible text differs per request, a page that fewer than ten documents got, and `watch` sources.
+
+A run without such a page and without a throttled source writes the same bytes as before.
+
 ### Changed — the corpora manifest lists `states-adult-education`
 
 The repo existed in the org and pins the toolkit, but was missing from `corpora.yml`, so propagate-pin's preflight stopped

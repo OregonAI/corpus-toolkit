@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections import Counter
 from datetime import date
 from importlib import metadata
 from pathlib import Path
@@ -53,11 +54,12 @@ class DriftRecord(NamedTuple):
 
     `outcome` uses the vocabulary of `source-outcomes.json` (`changed`, `unchanged`,
     `no_baseline`, `fetch_failed`, `unreadable_json`, `watch_path_missing`,
-    `archive_unreadable`, and `rate_limited`, which only a run whose host throttled it
-    writes) — the same strings, so a reader who learned one file has learned both. The one
+    `archive_unreadable`, and `rate_limited` and `identical_page`, which only a run that had
+    one writes) — the same strings, so a reader who learned one file has learned both. The one
     exception: a `changed` record whose source a later run could not check because of a
-    throttle stays `changed` (see `held_rate_limited_at`), so the outcome here can say
-    `changed` for a source `source-outcomes.json` says `rate_limited`.
+    throttle or a page many documents got stays `changed` (see `held_rate_limited_at` and
+    `held_identical_page_at`), so the outcome here can say `changed` for a source
+    `source-outcomes.json` says `rate_limited` or `identical_page`.
 
     `first_changed_at` is set the first run a source is observed `changed` against a given
     baseline and CARRIED while it stays changed against that same baseline; it is cleared
@@ -93,6 +95,13 @@ class DriftRecord(NamedTuple):
     # "not re-checked". Written to `drift-state.json` ONLY when set, so every other state file
     # is byte-identical to what v1.38.0 wrote. Cleared when a later run checks the source.
     held_rate_limited_at: str | None = None
+    # The same, for a run in which the source's address returned one page that many documents
+    # got (`identical_page`): the run did not see this source, so what was known is held.
+    held_identical_page_at: str | None = None
+
+
+HELD_BY = {"rate_limited": "held_rate_limited_at", "identical_page": "held_identical_page_at"}
+"""Outcome that learned nothing about a source -> the field that says so on a held record."""
 
 
 def _key(rec) -> tuple[str, str]:
@@ -117,7 +126,8 @@ def load_drift_state(root: Path) -> dict[tuple[str, str], DriftRecord]:
                               bool(r.get("had_baseline")), r["observed_at"],
                               r.get("first_changed_at"), r.get("old", ""), r.get("new", ""),
                               r.get("seeded_at"), r.get("accepted_at"),
-                              r.get("last_checked_at"), r.get("held_rate_limited_at"))
+                              r.get("last_checked_at"), r.get("held_rate_limited_at"),
+                              r.get("held_identical_page_at"))
             out[_key(rec)] = rec
         return out
     except (OSError, ValueError, KeyError, TypeError) as e:
@@ -128,14 +138,17 @@ def load_drift_state(root: Path) -> dict[tuple[str, str], DriftRecord]:
 
 
 def update_drift_state(prior: dict[tuple[str, str], DriftRecord], outcomes, changed,
-                       *, seeded: set, accepted: set, in_scope: set, checked_groups: set,
-                       declared_groups: set, today: date) -> dict[tuple[str, str], DriftRecord]:
+                       *, seeded: set, accepted: set, baselines: dict, checked_groups: set,
+                       declared_groups: set, today: date, identical_pages: set = frozenset()
+                       ) -> dict[tuple[str, str], DriftRecord]:
     """This run's state: last run's, with every in-scope observation replaced.
 
     `outcomes` are the run's `SourceOutcome`s (group, id, url, outcome, had_baseline);
     `changed` its `ChangedSource`s (group, id, url, old, new), used for the hashes.
     `seeded` and `accepted` are `(group, id)` keys the run wrote a baseline for, in seed
-    and refresh mode respectively.
+    and refresh mode respectively. `baselines` has every source in scope, with the hash its
+    manifest recorded when the run began ("" = none). `identical_pages` are the hashes of the
+    pages this run found to be the new version of no document.
 
     Three rules, all shared with `access-failures.json`:
     * an in-scope source is REPLACED by this run's observation;
@@ -147,7 +160,7 @@ def update_drift_state(prior: dict[tuple[str, str], DriftRecord], outcomes, chan
     today_s = today.isoformat()
     state = {}
     for k, rec in prior.items():
-        if rec.group in checked_groups and k not in in_scope:
+        if rec.group in checked_groups and k not in baselines:
             continue  # retired from a group this run enumerated
         if rec.group not in declared_groups and rec.group not in checked_groups:
             # the whole group is gone from the manifest: nothing can observe it again
@@ -157,11 +170,18 @@ def update_drift_state(prior: dict[tuple[str, str], DriftRecord], outcomes, chan
         k = (o.group, o.id)
         old, new = hashes.get(k, ("", ""))
         prev = prior.get(k)
-        if o.outcome == "rate_limited" and prev is not None and prev.outcome == "changed":
-            # The host throttled us, so this run learned nothing: hold what an earlier run
-            # DID learn (that the source differs from its baseline, since when, and the
-            # hashes) instead of overwriting it with an empty record (corpus-toolkit#224).
-            state[k] = prev._replace(held_rate_limited_at=today_s)
+        if (o.outcome in HELD_BY and prev is not None and prev.outcome == "changed"
+                and prev.old == baselines[k] and prev.new not in identical_pages):
+            # The host throttled us, or answered with a page that is not this document's, so
+            # this run learned nothing: hold what an earlier run DID learn (that the source
+            # differs from its baseline, since when, and the hashes) instead of overwriting it
+            # with an empty record (corpus-toolkit#224). Not once that baseline has moved: the
+            # corpus took a new version in, and the change that was recorded is over. Nor when
+            # the change was to that very page, seen by too few sources to be known for it then.
+            held = {**dict.fromkeys(HELD_BY.values()), HELD_BY[o.outcome]: today_s}
+            if o.outcome == "identical_page":
+                held["last_checked_at"] = today_s   # it was fetched: `--limit` moves on
+            state[k] = prev._replace(**held)
             continue
         first_changed = None
         if o.outcome == "changed":
@@ -182,8 +202,9 @@ def update_drift_state(prior: dict[tuple[str, str], DriftRecord], outcomes, chan
 
 def _record_json(rec: DriftRecord) -> dict:
     out = rec._asdict()
-    if out["held_rate_limited_at"] is None:
-        del out["held_rate_limited_at"]   # keeps every pre-#224 state file byte-identical
+    for field in HELD_BY.values():
+        if out[field] is None:
+            del out[field]   # written only when set, so every other state file keeps its bytes
     return out
 
 
@@ -306,12 +327,20 @@ def render_drift_md(state: dict[tuple[str, str], DriftRecord], access: dict,
             f"{t.get('unchanged', 0)} unchanged · {t.get('seeded', 0)} seeded · "
             f"{t.get('accepted', 0)} baselines accepted · {t.get('fetch_failed', 0)} fetch "
             f"failed · {not_comparable_now} not comparable"
-            + (f" · {t['rate_limited']} rate-limited" if t.get("rate_limited") else ""),
+            + (f" · {t['rate_limited']} rate-limited" if t.get("rate_limited") else "")
+            + (f" · {t['identical_page']} one page for many documents"
+               if t.get("identical_page") else ""),
             *([f"- **Rate-limited, not checked**: " + ", ".join(
                 f"{h}: {n}" for h, n in sorted(lr["rate_limited_hosts"].items()))
                + ". The host throttled the run (HTTP 429, or 503 with `Retry-After`) past "
                  "the retries, so these sources were not checked; nothing is known about "
                  "them."] if lr.get("rate_limited_hosts") else []),
+            *([f"- **One page for many documents, not checked**: " + "; ".join(
+                f"{p['sources']} sources got page `{p['page'][:12]}…`, such as {p['example']}"
+                for p in lr["identical_pages"])
+               + ". That page is the new version of none of them, so nothing is known about "
+                 "whether they changed. They are listed under Access failures."]
+              if lr.get("identical_pages") else []),
             "",
         ]
     lines += [
@@ -327,11 +356,14 @@ def render_drift_md(state: dict[tuple[str, str], DriftRecord], access: dict,
                     [[r.group, f"`{r.id}`",
                       (r.first_changed_at or r.observed_at)
                       + (f" (not re-checked {r.held_rate_limited_at}: host rate-limited the "
-                         f"run)" if r.held_rate_limited_at else ""),
+                         f"run)" if r.held_rate_limited_at else "")
+                      + (f" (not re-checked {r.held_identical_page_at}: its address returned one "
+                         f"page for many documents)" if r.held_identical_page_at else ""),
                       f"`{r.old[:12]}…`", f"`{r.new[:12]}…`", r.url] for r in changed])
 
     # ADR 0010: every compared source in the group changed. Computed over the state's
-    # last observations, group by group. Compared = changed + unchanged.
+    # last observations, group by group. Compared = changed + unchanged, without the held records:
+    # the run that held them compared nothing there, and it kept no `unchanged` record beside them.
     by_group: dict[str, dict] = {}
     for r in recs:
         g = by_group.setdefault(r.group, {"total": 0, "changed": 0, "unchanged": 0,
@@ -340,8 +372,9 @@ def render_drift_md(state: dict[tuple[str, str], DriftRecord], access: dict,
         g[r.outcome if r.outcome in g else "other"] += 1
     # A group a `--limit` run cut is not assessed: its observations are a sample of it.
     cut = set((lr.get("limit") or {}).get("unchecked_groups") or [])
-    together = [(g, c) for g, c in sorted(by_group.items())
-                if c["changed"] > 1 and c["unchanged"] == 0 and g not in cut]
+    held = Counter(r.group for r in recs if any(getattr(r, f) for f in HELD_BY.values()))
+    together = [(g, c["changed"] - held[g], c["total"]) for g, c in sorted(by_group.items())
+                if c["changed"] - held[g] > 1 and c["unchanged"] == 0 and g not in cut]
     lines += [
         f"## Groups whose every compared source changed ({len(together)})",
         "",
@@ -352,26 +385,31 @@ def render_drift_md(state: dict[tuple[str, str], DriftRecord], access: dict,
         "",
     ]
     lines += _table(["group", "changed of compared", "in group"],
-                    [[g, f"{c['changed']} of {c['changed'] + c['unchanged']}", c["total"]]
-                     for g, c in together])
+                    [[g, f"{n} of {n}", total] for g, n, total in together])
     if cut:
         lines += ["Groups **not assessed** because the last run's `--limit` left some of their "
                   "sources unchecked: " + ", ".join(f"`{g}`" for g in sorted(cut)) + ".", ""]
 
     esc_keys = {(e.group, e.id) for e in escalations}
+    one_page = {_key(r) for r in recs if r.outcome == "identical_page" or r.held_identical_page_at}
     acc_rows = []
     for k, rec in sorted(access.items()):
         elapsed = (today - date.fromisoformat(rec.first_failed_at)).days
         acc_rows.append([rec.group, f"`{rec.id}`", rec.consecutive_failures,
                          f"{rec.first_failed_at} ({elapsed}d)",
-                         "**escalated**" if k in esc_keys else ""])
+                         ", ".join(filter(None, [
+                             "**escalated**" if k in esc_keys else "",
+                             "one page for many documents" if k in one_page else ""]))])
     lines += [
         f"## Access failures ({len(access)}, {len(escalations)} escalated)",
         "",
         f"Our fetches of these sources have been failing. A source is **escalated** after "
         f"{escalate_runs} consecutive failed runs or {escalate_days} elapsed days since the "
         f"streak began, whichever comes first (ADR 0013). This is a fact about our access: "
-        f"the tool cannot tell a block from a page that moved, and does not guess.",
+        f"the tool cannot tell a block from a page that moved, and does not guess."
+        + (" Where the last column says \"one page for many documents\", the address did answer, "
+           "with a page that is not its document; that counts as a failed fetch."
+           if one_page & set(access) else ""),
         "",
     ]
     lines += _table(["group", "id", "consecutive failed runs", "failing since", ""], acc_rows)

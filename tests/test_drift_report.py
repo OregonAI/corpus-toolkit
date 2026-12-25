@@ -23,11 +23,11 @@ D1, D2, D3 = date(2026, 9, 1), date(2026, 9, 8), date(2026, 9, 15)
 
 
 def _run(prior, outcomes, changed=(), *, seeded=(), accepted=(), checked=None, declared=None, today=D1):
-    in_scope = {(o.group, o.id) for o in outcomes}
+    baselines = {(o.group, o.id): "old" for o in outcomes}
     groups = {o.group for o in outcomes}
     return drift_report.update_drift_state(
         prior, list(outcomes), list(changed), seeded=set(seeded), accepted=set(accepted),
-        in_scope=in_scope, checked_groups=set(checked if checked is not None else groups),
+        baselines=baselines, checked_groups=set(checked if checked is not None else groups),
         declared_groups=set(declared if declared is not None else groups), today=today)
 
 
